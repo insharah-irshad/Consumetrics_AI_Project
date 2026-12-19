@@ -48,3 +48,39 @@ def validate(df):
         "missing_values": int(df[usage_cols].isna().sum().sum()),
         "negative_values": int((df[usage_cols] < 0).sum().sum()),
     }
+
+
+# ---------------------------------------------------------------------------
+# Step L2: hourly data and the train/test split
+# ---------------------------------------------------------------------------
+AC_COLUMNS = ["BR_1_AC (kW)", "BR_2_AC (kW)", "BR_3_AC (kW)"]
+
+
+def to_hourly(df, start="2024-05-01", end="2024-09-30"):
+    """Select the analysis window and convert minute data to hourly data.
+
+    The raw values are POWER (kW). The mean power over one hour is the same
+    number as the energy used in that hour (kWh), so we use the mean.
+    """
+    window = df.loc[start:end]                 # both dates are included
+    hourly = window.resample("h").mean()       # one row per hour
+
+    return pd.DataFrame({
+        "usage_kw": hourly["Usage (kW)"],
+        # min_count=3 keeps the result empty (NaN) if any AC value is missing,
+        # instead of silently treating it as 0
+        "ac_kw": hourly[AC_COLUMNS].sum(axis=1, min_count=3),
+        "kitchen_kw": hourly["Kitchen (kW)"],
+    })
+
+
+def split_train_test(hourly, train_end="2024-08-31", test_start="2024-09-01"):
+    """Split in time order. No shuffling, so the future never leaks into training."""
+    train = hourly.loc[:train_end]
+    test = hourly.loc[test_start:]
+    return train, test
+
+
+def save_hourly(hourly, path):
+    """Save the hourly data to a small CSV file."""
+    hourly.to_csv(path)
