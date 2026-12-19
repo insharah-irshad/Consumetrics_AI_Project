@@ -21,16 +21,16 @@ def _anomaly_score(model, X):
     return -model.score_samples(X)          # sklearn returns the negative
 
 
-def train(features_train, baseline, random_state=42):
+def train(features_train, baseline, random_state=42, flag_fraction=FLAG_FRACTION):
     """Fit Isolation Forest on training features and set the severity cut-offs."""
     X = features_train[FEATURE_COLUMNS]
-    model = IsolationForest(n_estimators=200, contamination=FLAG_FRACTION,
+    model = IsolationForest(n_estimators=200, contamination=flag_fraction,
                             random_state=random_state)
     model.fit(X)
 
     train_scores = pd.Series(_anomaly_score(model, X))
     thresholds = {
-        "low": float(train_scores.quantile(1 - FLAG_FRACTION)),
+        "low": float(train_scores.quantile(1 - flag_fraction)),
         "medium": float(train_scores.quantile(MEDIUM_PERCENTILE)),
         "high": float(train_scores.quantile(HIGH_PERCENTILE)),
     }
