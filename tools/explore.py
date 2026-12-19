@@ -8,7 +8,7 @@ import matplotlib.pyplot as plt
 
 hourly = pd.read_csv("data/house31_hourly.csv", index_col="datetime", parse_dates=True)
 hourly["hour"] = hourly.index.hour
-hourly["weekday"] = hourly.index.dayofweek          # Monday = 0 ... Sunday = 6
+hourly["weekday"] = hourly.index.day_of_week          # Monday = 0 ... Sunday = 6
 hourly["is_weekend"] = hourly["weekday"] >= 5
 hourly["month"] = hourly.index.month
 hourly["ac_share"] = hourly["ac_kw"] / hourly["usage_kw"]
