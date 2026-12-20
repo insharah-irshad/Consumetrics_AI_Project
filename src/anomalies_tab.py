@@ -6,7 +6,7 @@ import pandas as pd
 
 SEVERITY_COLORS = {            # DESIGN.md section 4: (background, text)
     "Low": ("#E0A800", "black"),
-    "Medium": ("#E67E22", "white"),
+    "Medium": ("#E67E22", "black"),
     "High": ("#D64545", "white"),
 }
 
