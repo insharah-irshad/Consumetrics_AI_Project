@@ -2,6 +2,8 @@
 import tkinter as tk
 from tkinter import ttk
 
+import pandas as pd
+
 SEVERITY_COLORS = {            # DESIGN.md section 4: (background, text)
     "Low": ("#E0A800", "black"),
     "Medium": ("#E67E22", "white"),
@@ -12,8 +14,11 @@ SEVERITY_COLORS = {            # DESIGN.md section 4: (background, text)
 class AnomaliesTab(ttk.Frame):
     COLUMNS = ("time", "actual", "usual", "score", "severity")
 
-    def __init__(self, parent):
+    def __init__(self, parent, on_select_callback=None):
+        """on_select_callback: optional function. When a row is selected it
+        is called with the selected time (a pandas Timestamp)."""
         super().__init__(parent)
+        self.on_select_callback = on_select_callback
 
         self.tree = ttk.Treeview(self, columns=self.COLUMNS,
                                  show="headings", height=8)
@@ -59,9 +64,14 @@ class AnomaliesTab(ttk.Frame):
         selected = self.tree.selection()
         if not selected:
             return
-        when = self.tree.item(selected[0], "values")[0]
-        # Placeholder until the Lead delivers the insight card function.
-        self.detail.config(
-            text=f"Insight for {when} will appear here. "
-                 "This is a statistical anomaly, not a confirmed "
-                 "appliance fault or electricity theft.")
+        when_text = self.tree.item(selected[0], "values")[0]
+        if self.on_select_callback is not None:
+            # The GUI plugs in the insight function here.
+            self.detail.config(text=f"Selected {when_text}.")
+            self.on_select_callback(pd.Timestamp(when_text))
+        else:
+            # No callback yet: keep the placeholder.
+            self.detail.config(
+                text=f"Insight for {when_text} will appear here. "
+                     "This is a statistical anomaly, not a confirmed "
+                     "appliance fault or electricity theft.")
