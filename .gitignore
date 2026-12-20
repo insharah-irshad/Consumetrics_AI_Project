@@ -7,4 +7,4 @@ __pycache__/
 venv/
 
 # Environment variables
-.env
+.envmodels/*.joblib
