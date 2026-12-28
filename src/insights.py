@@ -58,34 +58,144 @@ def build_facts(table, hourly, when):
 
 
 def detect_patterns(table):
-    """Look for simple patterns across ALL flagged hours. Returns a list of strings."""
-    flagged = table[table["is_anomaly"]]
+    """Detect night-time clusters, repeated hours, consecutive anomalies,
+    and weekend-versus-weekday differences.
+    """
+    if table is None or table.empty:
+        return []
+
+    working = table.copy()
+    working.index = pd.to_datetime(working.index, errors="coerce")
+    working = working[~working.index.isna()].sort_index()
+
+    if working.empty or "is_anomaly" not in working.columns:
+        return []
+
+    flags = working["is_anomaly"].fillna(False).astype(bool)
+    flagged = working.loc[flags]
     n = len(flagged)
+
     if n == 0:
         return []
 
     patterns = []
+
     above = int((flagged["actual_kw"] > flagged["usual_kw"]).sum())
-    patterns.append(f"{n} unusual hours found: {above} higher than usual and "
-                    f"{n - above} lower than usual.")
+    patterns.append(
+        f"{n} unusual hours found: {above} higher than usual and "
+        f"{n - above} lower than usual."
+    )
 
-    night = int(sum(_period(h) == "night" for h in flagged.index.hour))
-    if n >= 4 and night / n >= 0.5:
-        patterns.append(f"{night} of {n} unusual hours fall at night (10 PM to 6 AM), "
-                        "which is only a third of the day.")
+    # Night-time activity: 10 PM to 6 AM
+    night_mask = pd.Series(
+        [_period(timestamp.hour) == "night" for timestamp in flagged.index],
+        index=flagged.index
+    )
+    night_times = flagged.index[night_mask]
+    night_count = len(night_times)
 
-    counts = flagged.index.hour.value_counts()
-    for hour, c in counts[counts >= 2].sort_index().items():
-        patterns.append(f"Unusual hours repeat around {hour:02d}:00 ({c} times).")
+    if night_count:
+        if night_count / n >= 0.5:
+            patterns.append(
+                f"{night_count} of {n} unusual hours occurred overnight "
+                "(10 PM to 6 AM)."
+            )
 
+        night_run = 0
+        longest_night_run = 0
+        previous = None
+
+        for timestamp in night_times:
+            if previous is not None and timestamp - previous == pd.Timedelta(hours=1):
+                night_run += 1
+            else:
+                night_run = 1
+
+            longest_night_run = max(longest_night_run, night_run)
+            previous = timestamp
+
+        if longest_night_run >= 2:
+            patterns.append(
+                f"A night-time cluster of {longest_night_run} consecutive "
+                "unusual hours was detected."
+            )
+
+    # Repeated clock hours
+    counts = flagged.index.hour.value_counts().sort_index()
+    for hour, count in counts[counts >= 2].items():
+        patterns.append(
+            f"Unusual readings repeated around {hour:02d}:00 "
+            f"({count} times)."
+        )
+
+    # Multiple unusual readings on the same date
     per_day = flagged.groupby(flagged.index.date).size()
-    for day, c in per_day[per_day >= 2].items():
-        patterns.append(f"{c} unusual hours on {day:%d %b}.")
+    for day, count in per_day[per_day >= 2].items():
+        patterns.append(f"{count} unusual hours occurred on {day:%d %b}.")
 
-    is_flag = table["is_anomaly"]
-    longest = (is_flag != is_flag.shift()).cumsum()[is_flag].value_counts()
-    if len(longest) and longest.max() >= 2:
-        patterns.append(f"Up to {int(longest.max())} unusual hours in a row.")
+    # Consecutive unusual hours; a missing timestamp breaks the sequence
+    longest_run = 0
+    current_run = 0
+    previous_time = None
+
+    for timestamp, is_flagged in flags.items():
+        if is_flagged:
+            if (
+                previous_time is not None
+                and timestamp - previous_time == pd.Timedelta(hours=1)
+            ):
+                current_run += 1
+            else:
+                current_run = 1
+
+            longest_run = max(longest_run, current_run)
+            previous_time = timestamp
+        else:
+            current_run = 0
+            previous_time = None
+
+    if longest_run >= 2:
+        patterns.append(
+            f"Up to {longest_run} unusual hours occurred consecutively."
+        )
+
+    # Weekend versus weekday: compare rates, not raw counts
+    weekday_mask = working.index.dayofweek < 5
+    weekend_mask = working.index.dayofweek >= 5
+
+    weekday_total = int(weekday_mask.sum())
+    weekend_total = int(weekend_mask.sum())
+
+    weekday_anomalies = int(flags[weekday_mask].sum())
+    weekend_anomalies = int(flags[weekend_mask].sum())
+
+    if weekday_total and weekend_total:
+        weekday_rate = weekday_anomalies / weekday_total * 100
+        weekend_rate = weekend_anomalies / weekend_total * 100
+
+        patterns.append(
+            f"Weekday anomaly rate: {weekday_rate:.2f}% "
+            f"({weekday_anomalies}/{weekday_total} hours); "
+            f"weekend anomaly rate: {weekend_rate:.2f}% "
+            f"({weekend_anomalies}/{weekend_total} hours)."
+        )
+
+        if weekend_rate > weekday_rate:
+            patterns.append(
+                "Unusual readings were proportionally more frequent "
+                "during weekends in this test period."
+            )
+        elif weekday_rate > weekend_rate:
+            patterns.append(
+                "Unusual readings were proportionally more frequent "
+                "on weekdays in this test period."
+            )
+        else:
+            patterns.append(
+                "Weekday and weekend anomaly rates were equal "
+                "in this test period."
+            )
+
     return patterns
 
 
@@ -117,3 +227,87 @@ def fallback_card(facts, patterns=None):
 def explain(table, hourly, when):
     """Text for the insight card."""
     return fallback_card(build_facts(table, hourly, when))
+
+
+def generate_recommendations(table, hourly):
+    """Generate practical recommendations from observed consumption data."""
+    if table is None or hourly is None:
+        return ["Load a dataset and run anomaly analysis to receive recommendations."]
+
+    flagged = table[table["is_anomaly"].astype(bool)]
+
+    if flagged.empty:
+        return [
+            "No unusual consumption hours were flagged in this test period.",
+            "Continue monitoring monthly usage to establish a reliable baseline.",
+            "Compare future consumption with similar weekdays and operating hours."
+        ]
+
+    actions = []
+    n = len(flagged)
+
+    # Repeated unusual hours
+    hour_counts = flagged.index.hour.value_counts()
+    repeated = hour_counts[hour_counts >= 2]
+
+    if not repeated.empty:
+        peak_hour = int(repeated.index[0])
+        actions.append(
+            f"Review activities and appliance schedules around "
+            f"{peak_hour:02d}:00. This hour has repeated unusual readings."
+        )
+
+    # Night-time consumption
+    night_count = sum(_period(h) == "night" for h in flagged.index.hour)
+    if night_count / n >= 0.5:
+        actions.append(
+            f"{night_count} of {n} unusual readings occurred overnight. "
+            "Compare night-time usage with normal occupancy and appliance schedules."
+        )
+
+    # AC contribution
+    if "ac_kw" in hourly.columns and "usage_kw" in hourly.columns:
+        matched = hourly.reindex(flagged.index)
+        valid = matched.dropna(subset=["ac_kw", "usage_kw"])
+
+        if not valid.empty:
+            shares = (
+                valid["ac_kw"] / valid["usage_kw"].clip(lower=0.05)
+            ).clip(0, 1)
+            average_share = float(shares.mean())
+
+            if average_share >= 0.60:
+                actions.append(
+                    f"AC contributed approximately {average_share * 100:.0f}% "
+                    "of usage during flagged hours. Review AC schedules and "
+                    "temperature settings where appropriate."
+                )
+
+    # Higher-than-usual readings
+    higher = flagged[flagged["actual_kw"] > flagged["usual_kw"]]
+    if len(higher) >= max(2, n // 2):
+        actions.append(
+            "Several flagged readings were above their usual levels. "
+            "Compare these periods with appliance usage and occupancy records."
+        )
+
+    # Lower-than-usual readings
+    lower = flagged[flagged["actual_kw"] < flagged["usual_kw"]]
+    if len(lower) >= max(2, n // 2):
+        actions.append(
+            "Several flagged readings were below their usual levels. "
+            "Check whether these periods match reduced activity or planned shutdowns."
+        )
+
+    if not actions:
+        actions.append(
+            "Review the flagged hours against appliance schedules and "
+            "daily activities to understand the unusual changes."
+        )
+
+    actions.append(
+        "Validate these observations against real usage records before "
+        "making appliance or maintenance decisions."
+    )
+
+    return actions
