@@ -16,9 +16,9 @@ because a drop at an hour with little usage would not look unusual.
 import numpy as np
 import pandas as pd
 
-from anomaly_model import score
-from data_processing import split_train_test
-from feature_engineering import build_features
+from .anomaly_model import score
+from .data_processing import split_train_test
+from .feature_engineering import build_features
 
 MIN_USUAL_FOR_DROP = 2.0      # kW
 

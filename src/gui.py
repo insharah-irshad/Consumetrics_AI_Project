@@ -53,7 +53,7 @@ GAP = 8         # between related elements
 SECTION = 16    # between sections
 
 ROOT = Path(__file__).resolve().parent.parent
-HOURLY_DATA = ROOT / "data" / "hourly.csv"                  # real file from the data member
+HOURLY_DATA = ROOT / "data" / "house31_hourly.csv"                  # real file from the data member
 DUMMY_HOURLY = ROOT / "data" / "dummy" / "dummy_hourly.csv"
 DUMMY_ANOMALIES = ROOT / "data" / "dummy" / "dummy_anomalies.csv"
 MODEL_PATH = ROOT / "models" / "consumetrics_model.joblib"
@@ -130,6 +130,7 @@ class Pipeline:
         self.features = _try_import("feature_engineering")
         self.model_mod = _try_import("anomaly_model")
         self.viz = _try_import("visualization")
+        self.insights = _try_import("insights")
         self.real_model = (_has(self.features, "fit_baseline", "build_features")
                            and _has(self.model_mod, "train", "score", "save_model"))
 
@@ -167,10 +168,18 @@ class Pipeline:
             return SimpleNamespace(model=None, baseline=None, demo=True)
         baseline = self.features.fit_baseline(train)
         feats = self.features.build_features(hourly, baseline)
-        model = self.model_mod.train(feats.loc[train.index])
-        MODEL_PATH.parent.mkdir(exist_ok=True)
-        self.model_mod.save_model(model, baseline, MODEL_PATH)
-        return SimpleNamespace(model=model, baseline=baseline, demo=False)
+        features_train = feats.loc[feats.index.intersection(train.index)]
+
+        bundle = self.model_mod.train(features_train, baseline)
+
+        MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+        self.model_mod.save_model(bundle, MODEL_PATH)
+
+        return SimpleNamespace(
+            model=bundle,
+            baseline=baseline,
+            demo=False
+        )
 
     def analyze(self, hourly, test, trained):
         if self.demo_mode:
@@ -180,7 +189,9 @@ class Pipeline:
             anoms = pd.read_csv(DUMMY_ANOMALIES, index_col="datetime", parse_dates=True)
             return anoms
         feats = self.features.build_features(hourly, trained.baseline)
-        return self.model_mod.score(trained.model, feats.loc[test.index])
+        features_test = feats.loc[feats.index.intersection(test.index)]
+        results = self.model_mod.score(trained.model, features_test)
+        return self.model_mod.build_anomaly_table(hourly, results, trained.baseline)
 
     def consumption_figure(self, hourly, anomalies, test_start):
         if _has(self.viz, "plot_consumption"):
@@ -478,7 +489,7 @@ class PlaceholderTab(ttk.Frame):
         super().__init__(parent, style="TFrame", padding=PAD)
         self.app = app
         self.label = tk.Label(
-            self, text=f"{title}\n\nThis tab is built by {owner} and will plug in here.",
+            self, text=f"{title}\\n\\nThis tab is built by {owner} and will plug in here.",
             font=app.fonts["body"], bg=THEME["bg"], fg=THEME["muted"], justify="center")
         self.label.pack(expand=True)
         self._title, self._owner = title, owner
@@ -486,8 +497,341 @@ class PlaceholderTab(ttk.Frame):
     def on_anomalies(self, anomalies):
         n = int(anomalies["is_anomaly"].astype(bool).sum())
         self.label.config(
-            text=f"{self._title}\n\n{n} unusual hours were found.\n"
+            text=f"{self._title}\\n\\n{n} unusual hours were found.\\n"
                  f"The full view is built by {self._owner} and will plug in here.")
+
+
+class AnomaliesTab(ttk.Frame):
+    def __init__(self, parent, app):
+        super().__init__(parent, style="TFrame", padding=PAD)
+        self.app = app
+
+        ttk.Label(
+            self, text="Detected Anomalies",
+            font=app.fonts["header"]
+        ).pack(anchor="w", pady=(0, GAP))
+
+        self.summary = ttk.Label(
+            self, text="Run anomaly analysis to see results.",
+            font=app.fonts["body"]
+        )
+        self.summary.pack(anchor="w", pady=(0, GAP))
+
+        table_frame = ttk.Frame(self)
+        table_frame.pack(fill="both", expand=True)
+
+        columns = ("datetime", "score", "severity")
+        self.table = ttk.Treeview(
+            table_frame, columns=columns, show="headings", height=15
+        )
+
+        self.table.heading("datetime", text="Date and Time")
+        self.table.heading("score", text="Anomaly Score")
+        self.table.heading("severity", text="Severity")
+
+        self.table.column("datetime", width=220, anchor="center")
+        self.table.column("score", width=160, anchor="center")
+        self.table.column("severity", width=140, anchor="center")
+
+        scrollbar = ttk.Scrollbar(
+            table_frame, orient="vertical", command=self.table.yview
+        )
+        self.table.configure(yscrollcommand=scrollbar.set)
+
+        self.table.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+        ttk.Label(
+            self,
+            text="Note: These are statistical anomaly flags, not confirmed faults or theft.",
+            font=app.fonts["label"]
+        ).pack(anchor="w", pady=(GAP, 0))
+
+    def on_anomalies(self, anomalies):
+        for item in self.table.get_children():
+            self.table.delete(item)
+
+        flagged = anomalies.loc[
+            anomalies["is_anomaly"].astype(bool)
+        ]
+
+        total = len(flagged)
+        counts = flagged["severity"].value_counts()
+
+        self.summary.config(
+            text=(
+                f"Total unusual hours: {total}    |    "
+                f"High: {counts.get('High', 0)}    "
+                f"Medium: {counts.get('Medium', 0)}    "
+                f"Low: {counts.get('Low', 0)}"
+            )
+        )
+
+        for timestamp, row in flagged.iterrows():
+            self.table.insert(
+                "",
+                "end",
+                values=(
+                    timestamp.strftime("%d %b %Y, %H:%M"),
+                    f"{float(row['score']):.4f}",
+                    row["severity"]
+                )
+            )
+
+
+
+class InsightsReportTab(ttk.Frame):
+    """Display anomaly patterns, explain selected hours and export a CSV report."""
+
+    def __init__(self, parent, app):
+        super().__init__(parent, style="TFrame", padding=PAD)
+        self.app = app
+        self.anomalies = None
+
+        ttk.Label(
+            self, text="Insights and Report", font=app.fonts["header"]
+        ).pack(anchor="w", pady=(0, GAP))
+
+        self.summary = ttk.Label(
+            self, text="Run anomaly analysis to generate insights.",
+            font=app.fonts["body"]
+        )
+        self.summary.pack(anchor="w", pady=(0, GAP))
+
+        buttons = ttk.Frame(self)
+        buttons.pack(fill="x", pady=(0, GAP))
+
+        ttk.Button(
+            buttons, text="Refresh Insights", command=self.refresh
+        ).pack(side="left", padx=(0, GAP))
+
+        ttk.Button(
+            buttons, text="Export CSV Report", command=self.export_report
+        ).pack(side="left")
+
+        ttk.Label(
+            self, text="Overall Patterns", font=app.fonts["bold"]
+        ).pack(anchor="w", pady=(GAP, 2))
+
+        self.patterns_box = tk.Text(
+            self, height=5, wrap="word", font=app.fonts["body"],
+            bg=THEME["card"], fg=THEME["text"], relief="solid",
+            borderwidth=1
+        )
+        self.patterns_box.pack(fill="x", pady=(0, GAP))
+        self.patterns_box.insert("1.0", "Patterns will appear after analysis.")
+        self.patterns_box.config(state="disabled")
+
+        ttk.Label(
+            self, text="Select an unusual hour for its explanation",
+            font=app.fonts["bold"]
+        ).pack(anchor="w", pady=(GAP, 2))
+
+        table_frame = ttk.Frame(self)
+        table_frame.pack(fill="both", expand=True)
+
+        columns = ("time", "actual", "usual", "severity")
+        self.table = ttk.Treeview(
+            table_frame, columns=columns, show="headings", height=7
+        )
+
+        headings = {
+            "time": "Date and Time",
+            "actual": "Actual kW",
+            "usual": "Usual kW",
+            "severity": "Severity",
+        }
+        widths = {"time": 220, "actual": 120, "usual": 120, "severity": 120}
+
+        for col in columns:
+            self.table.heading(col, text=headings[col])
+            self.table.column(col, width=widths[col], anchor="center")
+
+        scrollbar = ttk.Scrollbar(
+            table_frame, orient="vertical", command=self.table.yview
+        )
+        self.table.configure(yscrollcommand=scrollbar.set)
+        self.table.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        self.table.bind("<<TreeviewSelect>>", self.show_explanation)
+
+        ttk.Label(
+            self, text="Selected Hour Explanation",
+            font=app.fonts["bold"]
+        ).pack(anchor="w", pady=(GAP, 2))
+
+        self.explanation = tk.Text(
+            self, height=8, wrap="word", font=app.fonts["body"],
+            bg=THEME["card"], fg=THEME["text"], relief="solid",
+            borderwidth=1
+        )
+        self.explanation.pack(fill="x")
+
+        self._set_text(
+            self.explanation,
+            "Select an unusual hour above to see its explanation."
+        )
+
+        ttk.Label(
+            self,
+            text="Statistical anomaly flags are not confirmed appliance faults or electricity theft.",
+            font=app.fonts["label"]
+        ).pack(anchor="w", pady=(GAP, 0))
+
+    @staticmethod
+    def _set_text(widget, content):
+        widget.config(state="normal")
+        widget.delete("1.0", "end")
+        widget.insert("1.0", content)
+        widget.config(state="disabled")
+
+    def on_data(self, hourly):
+        self.anomalies = None
+        self.refresh()
+
+    def on_anomalies(self, anomalies):
+        self.anomalies = anomalies.copy()
+        self.refresh()
+
+    def refresh(self):
+        for item in self.table.get_children():
+            self.table.delete(item)
+
+        if self.anomalies is None or self.app.state.hourly is None:
+            self.summary.config(text="Run anomaly analysis to generate insights.")
+            self._set_text(self.patterns_box, "Patterns will appear after analysis.")
+            self._set_text(
+                self.explanation,
+                "Select an unusual hour above to see its explanation."
+            )
+            return
+
+        flagged = self.anomalies[
+            self.anomalies["is_anomaly"].astype(bool)
+        ]
+        counts = flagged["severity"].value_counts()
+
+        self.summary.config(
+            text=(
+                f"Unusual hours: {len(flagged)}    |    "
+                f"High: {counts.get('High', 0)}    "
+                f"Medium: {counts.get('Medium', 0)}    "
+                f"Low: {counts.get('Low', 0)}"
+            )
+        )
+
+        insights = self.app.pipeline.insights
+        if insights is not None:
+            patterns = insights.detect_patterns(self.anomalies)
+        else:
+            patterns = []
+
+        if patterns:
+            pattern_text = "\n".join(f"• {item}" for item in patterns)
+        else:
+            pattern_text = "No recurring patterns detected in the flagged hours."
+
+        self._set_text(self.patterns_box, pattern_text)
+
+        for when, row in flagged.iterrows():
+            self.table.insert(
+                "", "end",
+                iid=pd.Timestamp(when).isoformat(),
+                values=(
+                    pd.Timestamp(when).strftime("%d %b %Y, %H:%M"),
+                    f"{float(row['actual_kw']):.2f}",
+                    f"{float(row['usual_kw']):.2f}",
+                    row["severity"],
+                )
+            )
+
+        self._set_text(
+            self.explanation,
+            "Select an unusual hour from the table to see its explanation."
+        )
+
+    def show_explanation(self, event=None):
+        selected = self.table.selection()
+        if not selected:
+            return
+
+        if self.app.pipeline.insights is None:
+            self._set_text(
+                self.explanation,
+                "The insights module could not be loaded."
+            )
+            return
+
+        when = pd.Timestamp(selected[0])
+        try:
+            explanation = self.app.pipeline.insights.explain(
+                self.anomalies,
+                self.app.state.hourly,
+                when
+            )
+            self._set_text(self.explanation, explanation)
+        except Exception as exc:
+            log.exception("Could not generate anomaly explanation")
+            self._set_text(
+                self.explanation,
+                f"Could not generate this explanation: {exc}"
+            )
+
+    def export_report(self):
+        if self.anomalies is None:
+            messagebox.showinfo(
+                "No report available",
+                "Please run anomaly analysis before exporting."
+            )
+            return
+
+        path = filedialog.asksaveasfilename(
+            title="Save Consumetrics Report",
+            defaultextension=".csv",
+            filetypes=[("CSV files", "*.csv")],
+            initialfile="consumetrics_anomaly_report.csv"
+        )
+        if not path:
+            return
+
+        try:
+            report = self.anomalies.copy()
+            flagged = report["is_anomaly"].astype(bool)
+
+            report["insight"] = ""
+            if self.app.pipeline.insights is not None:
+                for when in report.index[flagged]:
+                    report.at[when, "insight"] = (
+                        self.app.pipeline.insights.explain(
+                            self.anomalies,
+                            self.app.state.hourly,
+                            when
+                        )
+                    )
+
+                patterns = self.app.pipeline.insights.detect_patterns(
+                    self.anomalies
+                )
+            else:
+                patterns = []
+
+            report["overall_patterns"] = " | ".join(patterns)
+            report["safety_note"] = (
+                "Statistical anomaly; not a confirmed appliance fault or theft."
+            )
+
+            report.to_csv(path, index_label="datetime")
+
+            messagebox.showinfo(
+                "Report exported",
+                f"CSV report saved successfully:\n{path}"
+            )
+        except Exception as exc:
+            log.exception("Could not export report")
+            messagebox.showerror(
+                "Export failed",
+                f"Could not save the report:\n{exc}"
+            )
 
 
 # --------------------------------------------------------------------------
@@ -567,8 +911,8 @@ class App(tk.Tk):
         self.tabs.add(self.dash_tab, text="Dashboard")
         # Plug the teammates' real tab classes in here when they are ready.
         self.extra_tabs = [
-            PlaceholderTab(self.tabs, self, "Anomalies", "Aiman"),
-            PlaceholderTab(self.tabs, self, "Insights and Report", "the data and model lead"),
+            AnomaliesTab(self.tabs, self),
+            InsightsReportTab(self.tabs, self),
         ]
         self.tabs.add(self.extra_tabs[0], text="Anomalies")
         self.tabs.add(self.extra_tabs[1], text="Insights and Report")

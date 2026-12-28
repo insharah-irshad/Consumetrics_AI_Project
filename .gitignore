@@ -8,3 +8,6 @@ venv/
 
 # Environment variables
 .envmodels/*.joblib
+
+models/*.joblib
+reports/test_*.png

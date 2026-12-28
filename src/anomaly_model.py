@@ -8,7 +8,7 @@ import joblib
 import pandas as pd
 from sklearn.ensemble import IsolationForest
 
-from feature_engineering import FEATURE_COLUMNS
+from .feature_engineering import FEATURE_COLUMNS
 
 # Severity cut-offs are percentiles of the TRAINING scores
 FLAG_FRACTION = 0.02     # the 2% most unusual training hours define "unusual"

@@ -1,0 +1,731 @@
+"""Consumetrics desktop app (Tkinter).
+
+This file only builds the interface and calls functions from the other modules.
+It contains NO machine-learning code (DECISIONS.md, D9).
+
+Owner of this file's main window, Data tab and Dashboard tab: Ashweena.
+Other tabs are plugged in by teammates (see TAB PLUG-IN POINTS near the bottom).
+
+Slow work (loading, training, scoring) runs in a background thread. The thread
+puts its result in a queue and the main thread polls the queue with after(),
+because Tkinter widgets may only be changed from the main thread.
+"""
+import importlib
+import logging
+import queue
+import sys
+import threading
+import time
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+import tkinter.font as tkfont
+from types import SimpleNamespace
+
+import pandas as pd
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+from matplotlib.figure import Figure
+
+log = logging.getLogger("consumetrics")
+
+# --------------------------------------------------------------------------
+# Constants: colours, fonts, spacing (DESIGN.md sections 4 and 9)
+# --------------------------------------------------------------------------
+THEME = {
+    "bg": "#F5F7FA",
+    "card": "#FFFFFF",
+    "border": "#DDE3EA",
+    "text": "#1F2933",
+    "muted": "#5B6770",
+    "accent": "#1F6FEB",
+    "line": "#4A6FA5",
+    "anomaly": "#D64545",
+    "sev_low": "#E0A800",
+    "sev_medium": "#E67E22",
+    "sev_high": "#D64545",
+    "disabled_bg": "#C9D1DA",
+}
+# Change FONT_SCALE (for example to 1.3) to make everything bigger for a projector.
+FONT_SCALE = 1.0
+FONT_SIZES = {"header": 16, "card": 22, "body": 11, "label": 10, "status": 10}
+PAD = 12        # around panels
+GAP = 8         # between related elements
+SECTION = 16    # between sections
+
+ROOT = Path(__file__).resolve().parent.parent
+HOURLY_DATA = ROOT / "data" / "hourly.csv"                  # real file from the data member
+DUMMY_HOURLY = ROOT / "data" / "dummy" / "dummy_hourly.csv"
+DUMMY_ANOMALIES = ROOT / "data" / "dummy" / "dummy_anomalies.csv"
+MODEL_PATH = ROOT / "models" / "consumetrics_model.joblib"
+
+REQUIRED_COLUMNS = ["usage_kw", "ac_kw", "kitchen_kw"]
+TRAIN_END = pd.Timestamp("2024-08-31 23:00")   # training: May-Aug, test: Sep (D5)
+ANOMALY_COLUMNS = ["score", "is_anomaly", "severity"]
+
+
+class UserError(Exception):
+    """An error whose message is already written for the end user."""
+
+
+# --------------------------------------------------------------------------
+# Backend adapter: the ONLY place where gui.py touches other modules.
+# If a teammate's module is missing, the app runs in DEMO MODE on fake data.
+# --------------------------------------------------------------------------
+def _try_import(name):
+    try:
+        return importlib.import_module(f"src.{name}")
+    except ModuleNotFoundError as exc:
+        if exc.name == f"src.{name}":      # module simply not written yet
+            return None
+        log.warning("Could not import src.%s: %s", name, exc)
+        return None
+    except Exception as exc:               # a teammate's file has a bug: don't crash the GUI
+        log.warning("Could not import src.%s: %s", name, exc)
+        return None
+
+
+def _has(module, *names):
+    return module is not None and all(hasattr(module, n) for n in names)
+
+
+def validate_hourly(df):
+    """Check an hourly DataFrame and return a report dict (never raises)."""
+    report = {"rows": len(df), "start": None, "end": None, "missing": 0,
+              "missing_cols": [], "problems": [], "ok": False}
+    if "Usage (kW)" in df.columns:
+        report["problems"].append(
+            "This looks like the raw minute-level file. Please choose the hourly "
+            "file (columns usage_kw, ac_kw, kitchen_kw).")
+        return report
+    report["missing_cols"] = [c for c in REQUIRED_COLUMNS if c not in df.columns]
+    for col in report["missing_cols"]:
+        report["problems"].append(f"Column '{col}' not found")
+    if not isinstance(df.index, pd.DatetimeIndex):
+        report["problems"].append("The first column must hold dates and times")
+        return report
+    if len(df):
+        report["start"], report["end"] = df.index.min(), df.index.max()
+    if not df.index.is_monotonic_increasing:
+        report["problems"].append("Rows are not in date order")
+    if df.index.has_duplicates:
+        report["problems"].append("Some date and time values appear twice")
+    present = [c for c in REQUIRED_COLUMNS if c in df.columns]
+    report["missing"] = int(df[present].isna().sum().sum()) if present else 0
+    if len(df) and report["start"] is not None:
+        if (df.index <= TRAIN_END).sum() == 0:
+            report["problems"].append("No data found for the training months (May to Aug 2024)")
+        if (df.index > TRAIN_END).sum() == 0:
+            report["problems"].append("No data found for the test month (Sep 2024)")
+    else:
+        report["problems"].append("The file has no rows")
+    report["ok"] = not report["problems"]
+    return report
+
+
+class Pipeline:
+    """Thin layer between the GUI and the backend modules."""
+
+    def __init__(self):
+        self.data_processing = _try_import("data_processing")
+        self.features = _try_import("feature_engineering")
+        self.model_mod = _try_import("anomaly_model")
+        self.viz = _try_import("visualization")
+        self.real_model = (_has(self.features, "fit_baseline", "build_features")
+                           and _has(self.model_mod, "train", "score", "save_model"))
+
+    @property
+    def demo_mode(self):
+        return not self.real_model
+
+    def default_data_path(self):
+        if HOURLY_DATA.exists():
+            return HOURLY_DATA
+        return DUMMY_HOURLY
+
+    def load_hourly(self, path):
+        """Return (hourly or None, validation report). Raises UserError if unreadable."""
+        path = Path(path)
+        if not path.exists():
+            raise UserError(f"The file '{path.name}' was not found. "
+                            "Run tools/make_dummy_data.py or choose another file.")
+        try:
+            df = pd.read_csv(path, index_col=0, parse_dates=True)
+        except Exception as exc:
+            raise UserError(f"Could not read '{path.name}' as a CSV file. "
+                            f"Please choose a valid hourly CSV. ({exc})")
+        report = validate_hourly(df)
+        return (df if report["ok"] else None), report
+
+    def split(self, hourly):
+        if _has(self.data_processing, "split_train_test"):
+            return self.data_processing.split_train_test(hourly, TRAIN_END)
+        return hourly.loc[:TRAIN_END].copy(), hourly.loc[TRAIN_END + pd.Timedelta(hours=1):].copy()
+
+    def train(self, hourly, train):
+        if self.demo_mode:
+            time.sleep(1.5)                     # pretend to train, to show the progress bar
+            return SimpleNamespace(model=None, baseline=None, demo=True)
+        baseline = self.features.fit_baseline(train)
+        feats = self.features.build_features(hourly, baseline)
+        model = self.model_mod.train(feats.loc[train.index])
+        MODEL_PATH.parent.mkdir(exist_ok=True)
+        self.model_mod.save_model(model, baseline, MODEL_PATH)
+        return SimpleNamespace(model=model, baseline=baseline, demo=False)
+
+    def analyze(self, hourly, test, trained):
+        if self.demo_mode:
+            time.sleep(1.0)
+            if not DUMMY_ANOMALIES.exists():
+                raise UserError("Demo results file is missing. Run tools/make_dummy_data.py first.")
+            anoms = pd.read_csv(DUMMY_ANOMALIES, index_col="datetime", parse_dates=True)
+            return anoms
+        feats = self.features.build_features(hourly, trained.baseline)
+        return self.model_mod.score(trained.model, feats.loc[test.index])
+
+    def consumption_figure(self, hourly, anomalies, test_start):
+        if _has(self.viz, "plot_consumption"):
+            fig = self.viz.plot_consumption(hourly, anomalies)
+            pyplot = sys.modules.get("matplotlib.pyplot")
+            if pyplot is not None:
+                pyplot.close(fig)               # keep it usable, stop pyplot tracking it
+            return fig
+        return fallback_consumption_figure(hourly, anomalies, test_start)
+
+
+def fallback_consumption_figure(hourly, anomalies, test_start):
+    """Simple stand-in chart used until the charts member's plot_consumption exists."""
+    fig = Figure(figsize=(9, 4), dpi=100, constrained_layout=True)
+    ax = fig.add_subplot(111)
+    ax.plot(hourly.index, hourly["usage_kw"], color=THEME["line"], linewidth=0.8)
+    if anomalies is not None and len(anomalies) and "is_anomaly" in anomalies:
+        flagged = anomalies[anomalies["is_anomaly"].astype(bool)].index
+        flagged = flagged.intersection(hourly.index)
+        ax.scatter(flagged, hourly.loc[flagged, "usage_kw"], color=THEME["anomaly"],
+                   s=14, zorder=3, label="Unusual hour")
+        ax.legend(loc="upper left")
+    if test_start is not None and test_start < hourly.index.max():
+        ax.axvspan(test_start, hourly.index.max(), color=THEME["border"], alpha=0.4, lw=0)
+    ax.set_title("Electricity usage over time")
+    ax.set_xlabel("Date")
+    ax.set_ylabel("Usage (kW per hour)")
+    ax.grid(True, linewidth=0.5, alpha=0.5)
+    fig.autofmt_xdate()
+    return fig
+
+
+def summary_stats(hourly, anomalies):
+    """Numbers for the four dashboard cards. Hourly mean kW equals kWh for that hour."""
+    usage = hourly["usage_kw"]
+    peak_ts = usage.idxmax()
+    stats = {
+        "total_kwh": float(usage.sum()),
+        "avg_kw": float(usage.mean()),
+        "peak_time": peak_ts,
+        "peak_kw": float(usage.loc[peak_ts]),
+        "anomalies": None,
+    }
+    if anomalies is not None:
+        stats["anomalies"] = int(anomalies["is_anomaly"].astype(bool).sum())
+    return stats
+
+
+# --------------------------------------------------------------------------
+# Small reusable widgets
+# --------------------------------------------------------------------------
+def make_fonts(root):
+    base = tkfont.nametofont("TkDefaultFont").actual()["family"]
+    s = lambda key: max(7, round(FONT_SIZES[key] * FONT_SCALE))
+    return {
+        "header": (base, s("header"), "bold"),
+        "card": (base, s("card"), "bold"),
+        "body": (base, s("body")),
+        "bold": (base, s("body"), "bold"),
+        "label": (base, s("label")),
+        "status": (base, s("status")),
+    }
+
+
+class SummaryCard(tk.Frame):
+    """A white card with a small label, a large number and a small note."""
+
+    def __init__(self, parent, title, fonts):
+        super().__init__(parent, bg=THEME["card"], highlightbackground=THEME["border"],
+                         highlightthickness=1, padx=PAD, pady=PAD)
+        self._title = tk.Label(self, text=title, font=fonts["label"], bg=THEME["card"],
+                               fg=THEME["muted"], anchor="w")
+        self._value = tk.Label(self, text="--", font=fonts["card"], bg=THEME["card"],
+                               fg=THEME["text"], anchor="w")
+        self._note = tk.Label(self, text=" ", font=fonts["label"], bg=THEME["card"],
+                              fg=THEME["muted"], anchor="w")
+        for w in (self._title, self._value, self._note):
+            w.pack(fill="x")
+
+    def set(self, value, note=" "):
+        self._value.config(text=value)
+        self._note.config(text=note)
+
+
+def section(parent, title, fonts):
+    """A white panel with a bold title. Returns (outer, inner) frames."""
+    outer = tk.Frame(parent, bg=THEME["card"], highlightbackground=THEME["border"],
+                     highlightthickness=1)
+    tk.Label(outer, text=title, font=fonts["bold"], bg=THEME["card"], fg=THEME["text"],
+             anchor="w").pack(fill="x", padx=PAD, pady=(PAD, GAP))
+    inner = tk.Frame(outer, bg=THEME["card"])
+    inner.pack(fill="both", expand=True, padx=PAD, pady=(0, PAD))
+    return outer, inner
+
+
+# --------------------------------------------------------------------------
+# Data tab
+# --------------------------------------------------------------------------
+class DataTab(ttk.Frame):
+    def __init__(self, parent, app):
+        super().__init__(parent, style="TFrame", padding=PAD)
+        self.app = app
+        f = app.fonts
+
+        outer, box = section(self, "Dataset", f)
+        outer.pack(fill="x", pady=(0, SECTION))
+        self.dataset_label = tk.Label(box, text="Loading...", font=f["body"], bg=THEME["card"],
+                                      fg=THEME["text"], anchor="w")
+        self.dataset_label.pack(side="left")
+        self.browse_btn = ttk.Button(box, text="Browse other CSV", command=self.browse)
+        self.browse_btn.pack(side="right")
+
+        outer, box = section(self, "Validation", f)
+        outer.pack(fill="x", pady=(0, SECTION))
+        self.v_rows = self._field(box, "Rows", 0)
+        self.v_period = self._field(box, "Period", 1)
+        self.v_missing = self._field(box, "Missing values", 2)
+        self.v_columns = self._field(box, "Columns found", 3)
+        self.v_problem = tk.Label(box, text="", font=f["body"], bg=THEME["card"],
+                                  fg=THEME["anomaly"], anchor="w", justify="left", wraplength=900)
+        self.v_problem.grid(row=4, column=0, columnspan=2, sticky="w", pady=(GAP, 0))
+
+        outer, box = section(self, "Analysis period", f)
+        outer.pack(fill="x", pady=(0, SECTION))
+        self.period_label = tk.Label(
+            box, text="Training: May to Aug 2024      Test: Sep 2024", font=f["body"],
+            bg=THEME["card"], fg=THEME["text"], anchor="w", justify="left")
+        self.period_label.pack(anchor="w")
+
+        row = ttk.Frame(self)
+        row.pack(fill="x")
+        self.run_btn = ttk.Button(row, text="Run preprocessing", style="Accent.TButton",
+                                  command=self.run_preprocessing)
+        self.run_btn.pack(side="left")
+        self.hint = tk.Label(row, text="", font=f["label"], bg=THEME["bg"], fg=THEME["muted"])
+        self.hint.pack(side="left", padx=GAP * 2)
+
+    def _field(self, parent, label, row):
+        f = self.app.fonts
+        tk.Label(parent, text=label, font=f["label"], bg=THEME["card"], fg=THEME["muted"],
+                 width=16, anchor="w").grid(row=row, column=0, sticky="w", pady=2)
+        value = tk.Label(parent, text="--", font=f["body"], bg=THEME["card"], fg=THEME["text"],
+                         anchor="w")
+        value.grid(row=row, column=1, sticky="w", pady=2)
+        return value
+
+    # ---- actions ----
+    def browse(self):
+        path = filedialog.askopenfilename(
+            title="Choose an hourly CSV file",
+            filetypes=[("CSV files", "*.csv"), ("All files", "*.*")])
+        if path:
+            self.app.load_dataset(Path(path), bundled=False)
+
+    def run_preprocessing(self):
+        self.app.run_preprocessing()
+
+    # ---- display ----
+    def show_validation(self, name, report, bundled):
+        tag = "bundled" if bundled else "your file"
+        self.dataset_label.config(text=f"{name} ({tag})")
+        self.v_rows.config(text=f"{report['rows']:,}")
+        if report["start"] is not None:
+            self.v_period.config(text=f"{report['start']:%d %b %Y} to {report['end']:%d %b %Y}")
+        else:
+            self.v_period.config(text="--")
+        self.v_missing.config(text=str(report["missing"]))
+        if report["missing_cols"]:
+            self.v_columns.config(text="missing: " + ", ".join(report["missing_cols"]))
+        else:
+            self.v_columns.config(text="OK")
+        self.v_problem.config(text="\n".join(report["problems"]))
+
+    def refresh_buttons(self):
+        s = self.app.state
+        can_run = s.valid and not s.preprocessed and not self.app.busy
+        self.run_btn.config(state="normal" if can_run else "disabled")
+        self.browse_btn.config(state="disabled" if self.app.busy else "normal")
+        if not s.valid:
+            self.hint.config(text="Load a valid file first.")
+        elif s.preprocessed:
+            self.hint.config(text="Preprocessing done. Go to the Dashboard tab.")
+        else:
+            self.hint.config(text="")
+
+    def show_split(self, train, test):
+        self.period_label.config(
+            text=f"Training: May to Aug 2024 ({len(train):,} hours)      "
+                 f"Test: Sep 2024 ({len(test):,} hours)")
+
+
+# --------------------------------------------------------------------------
+# Dashboard tab
+# --------------------------------------------------------------------------
+class DashboardTab(ttk.Frame):
+    def __init__(self, parent, app):
+        super().__init__(parent, style="TFrame", padding=PAD)
+        self.app = app
+        f = app.fonts
+
+        cards = ttk.Frame(self)
+        cards.pack(fill="x", pady=(0, SECTION))
+        self.cards = {}
+        for i, (key, title) in enumerate([("total", "Total kWh"), ("avg", "Average kW"),
+                                          ("peak", "Peak hour"), ("anoms", "Anomalies found")]):
+            card = SummaryCard(cards, title, f)
+            card.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else GAP, 0))
+            cards.columnconfigure(i, weight=1, uniform="cards")
+            self.cards[key] = card
+
+        row = ttk.Frame(self)
+        row.pack(side="bottom", fill="x")
+        self.train_btn = ttk.Button(row, text="Train model", style="Accent.TButton",
+                                    command=self.app.train_model)
+        self.train_btn.pack(side="left")
+        self.analyze_btn = ttk.Button(row, text="Analyze test month", style="Accent.TButton",
+                                      command=self.app.analyze_test_month)
+        self.analyze_btn.pack(side="left", padx=(GAP, 0))
+        self.hint = tk.Label(row, text="", font=f["label"], bg=THEME["bg"], fg=THEME["muted"])
+        self.hint.pack(side="left", padx=GAP * 2)
+
+        outer = tk.Frame(self, bg=THEME["card"], highlightbackground=THEME["border"],
+                         highlightthickness=1)
+        outer.pack(fill="both", expand=True, pady=(0, GAP))
+        self.chart_frame = tk.Frame(outer, bg=THEME["card"])
+        self.chart_frame.pack(fill="both", expand=True, padx=2, pady=2)
+        self.empty_msg = tk.Label(self.chart_frame, text="No data loaded yet.", font=f["body"],
+                                  bg=THEME["card"], fg=THEME["muted"])
+        self.empty_msg.pack(expand=True)
+
+        self._canvas = None
+
+    def refresh(self):
+        """Redraw the cards and the chart from the app state."""
+        s = self.app.state
+        if s.hourly is None:
+            for card in self.cards.values():
+                card.set("--")
+            self._clear_chart("No data loaded yet.")
+            return
+        st = summary_stats(s.hourly, s.anomalies)
+        self.cards["total"].set(f"{st['total_kwh']:,.0f}",
+                                f"{s.hourly.index.min():%b} to {s.hourly.index.max():%b %Y}")
+        self.cards["avg"].set(f"{st['avg_kw']:.2f}", "kW, all hours")
+        self.cards["peak"].set(f"{st['peak_time']:%d %b, %H:%M}", f"{st['peak_kw']:.2f} kW")
+        if st["anomalies"] is None:
+            self.cards["anoms"].set("--", "Analyze the test month first")
+        else:
+            self.cards["anoms"].set(str(st["anomalies"]), "unusual hours in the test month")
+        test_start = s.test.index.min() if s.test is not None and len(s.test) else None
+        self.show_figure(self.app.pipeline.consumption_figure(s.hourly, s.anomalies, test_start))
+
+    def _clear_chart(self, message):
+        for w in self.chart_frame.winfo_children():
+            w.destroy()
+        self._canvas = None
+        tk.Label(self.chart_frame, text=message, font=self.app.fonts["body"],
+                 bg=THEME["card"], fg=THEME["muted"]).pack(expand=True)
+
+    def show_figure(self, fig):
+        for w in self.chart_frame.winfo_children():
+            w.destroy()
+        canvas = FigureCanvasTkAgg(fig, master=self.chart_frame)
+        toolbar = NavigationToolbar2Tk(canvas, self.chart_frame, pack_toolbar=False)
+        toolbar.update()
+        toolbar.pack(side="bottom", fill="x")
+        canvas.get_tk_widget().pack(fill="both", expand=True)
+        canvas.draw()
+        self._canvas = canvas
+
+    def refresh_buttons(self):
+        s, busy = self.app.state, self.app.busy
+        self.train_btn.config(state="normal" if s.preprocessed and not busy else "disabled")
+        self.analyze_btn.config(state="normal" if s.trained and not busy else "disabled")
+        if not s.preprocessed:
+            self.hint.config(text="Step 1: run preprocessing on the Data tab.")
+        elif not s.trained:
+            self.hint.config(text="Step 2: train the model.")
+        elif s.anomalies is None:
+            self.hint.config(text="Step 3: analyze the test month.")
+        else:
+            self.hint.config(text="Done. See the Anomalies and Insights tabs.")
+
+
+# --------------------------------------------------------------------------
+# TAB PLUG-IN POINTS
+# A tab for Anomalies / Insights / Patterns / ... is any ttk.Frame subclass whose
+# constructor is (parent, app). It may define:
+#     on_anomalies(self, anomalies_df)   called after "Analyze test month"
+#     on_data(self, hourly_df)           called after new data is loaded
+# Replace the PlaceholderTab entries in App.TAB_PLAN with the real classes.
+# --------------------------------------------------------------------------
+class PlaceholderTab(ttk.Frame):
+    def __init__(self, parent, app, title="", owner=""):
+        super().__init__(parent, style="TFrame", padding=PAD)
+        self.app = app
+        self.label = tk.Label(
+            self, text=f"{title}\n\nThis tab is built by {owner} and will plug in here.",
+            font=app.fonts["body"], bg=THEME["bg"], fg=THEME["muted"], justify="center")
+        self.label.pack(expand=True)
+        self._title, self._owner = title, owner
+
+    def on_anomalies(self, anomalies):
+        n = int(anomalies["is_anomaly"].astype(bool).sum())
+        self.label.config(
+            text=f"{self._title}\n\n{n} unusual hours were found.\n"
+                 f"The full view is built by {self._owner} and will plug in here.")
+
+
+# --------------------------------------------------------------------------
+# Main application window
+# --------------------------------------------------------------------------
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Consumetrics: Electricity Usage Analysis")
+        self.geometry("1200x750")
+        self.minsize(1000, 650)
+        self.configure(bg=THEME["bg"])
+        self.fonts = make_fonts(self)
+        self.pipeline = Pipeline()
+        self.busy = False
+        self.state = SimpleNamespace(hourly=None, report=None, valid=False, preprocessed=False,
+                                     train=None, test=None, trained=None, anomalies=None)
+        self._style()
+        self._build_header()
+        self._build_status_bar()
+        self._build_tabs()
+        self.report_callback_exception = self._unhandled
+        self.after(100, self.load_bundled)
+
+    # ---- construction ----
+    def _style(self):
+        st = ttk.Style(self)
+        st.theme_use("clam")
+        f = self.fonts
+        st.configure(".", font=f["body"], background=THEME["bg"], foreground=THEME["text"])
+        st.configure("TFrame", background=THEME["bg"])
+        st.configure("TButton", font=f["body"], padding=(14, 6))
+        st.configure("Accent.TButton", background=THEME["accent"], foreground="#FFFFFF",
+                     bordercolor=THEME["accent"], focusthickness=2)
+        st.map("Accent.TButton",
+               background=[("disabled", THEME["disabled_bg"]), ("active", "#1858BF")],
+               foreground=[("disabled", "#FFFFFF")])
+        st.configure("TNotebook", background=THEME["bg"], borderwidth=0)
+        st.configure("TNotebook.Tab", font=f["body"], padding=(16, 8), background=THEME["border"],
+                     foreground=THEME["text"])
+        st.map("TNotebook.Tab",
+               background=[("selected", THEME["accent"])],
+               foreground=[("selected", "#FFFFFF")])
+        st.configure("Horizontal.TProgressbar", troughcolor=THEME["border"],
+                     background=THEME["accent"])
+
+    def _build_header(self):
+        bar = tk.Frame(self, bg=THEME["card"], highlightbackground=THEME["border"],
+                       highlightthickness=1)
+        bar.pack(side="top", fill="x")
+        tk.Label(bar, text="Consumetrics", font=self.fonts["header"], bg=THEME["card"],
+                 fg=THEME["text"]).pack(side="left", padx=PAD, pady=GAP)
+        self.demo_badge = tk.Label(bar, text="", font=self.fonts["bold"], bg=THEME["card"],
+                                   fg=THEME["anomaly"])
+        self.demo_badge.pack(side="left", padx=PAD)
+        self.header_info = tk.Label(bar, text="No dataset loaded", font=self.fonts["label"],
+                                    bg=THEME["card"], fg=THEME["muted"])
+        self.header_info.pack(side="right", padx=PAD)
+        if self.pipeline.demo_mode:
+            self.demo_badge.config(text="DEMO MODE: model and results are fake placeholders")
+
+    def _build_status_bar(self):
+        bar = tk.Frame(self, bg=THEME["bg"])
+        bar.pack(side="bottom", fill="x")
+        self.status = tk.Label(bar, text="Ready", font=self.fonts["status"], bg=THEME["bg"],
+                               fg=THEME["muted"], anchor="w")
+        self.status.pack(side="left", fill="x", expand=True, padx=PAD, pady=4)
+        self.progress = ttk.Progressbar(bar, mode="indeterminate", length=180)
+        self.progress.pack(side="right", padx=PAD, pady=4)
+
+    def _build_tabs(self):
+        self.tabs = ttk.Notebook(self)
+        self.tabs.pack(fill="both", expand=True, padx=PAD, pady=(PAD, 0))
+        self.data_tab = DataTab(self.tabs, self)
+        self.dash_tab = DashboardTab(self.tabs, self)
+        self.tabs.add(self.data_tab, text="Data")
+        self.tabs.add(self.dash_tab, text="Dashboard")
+        # Plug the teammates' real tab classes in here when they are ready.
+        self.extra_tabs = [
+            PlaceholderTab(self.tabs, self, "Anomalies", "Aiman"),
+            PlaceholderTab(self.tabs, self, "Insights and Report", "the data and model lead"),
+        ]
+        self.tabs.add(self.extra_tabs[0], text="Anomalies")
+        self.tabs.add(self.extra_tabs[1], text="Insights and Report")
+        self.refresh_all()
+
+    # ---- status helpers ----
+    def set_status(self, text):
+        self.status.config(text=text)
+
+    def refresh_all(self):
+        self.data_tab.refresh_buttons()
+        self.dash_tab.refresh_buttons()
+
+    # ---- background tasks (thread + queue + after) ----
+    def run_task(self, work, on_done, start_text, done_text, doing):
+        """Run work() in a thread. on_done(result) runs on the main thread."""
+        if self.busy:
+            return
+        self.busy = True
+        self.set_status(start_text)
+        self.progress.config(mode="indeterminate")
+        self.progress.start(12)
+        self.refresh_all()
+        q = queue.Queue()
+
+        def worker():
+            try:
+                q.put(("ok", work()))
+            except Exception as exc:          # sent to the main thread, never shown raw
+                if isinstance(exc, UserError):
+                    log.warning("Task failed: %s (%s)", doing, exc)
+                else:
+                    log.exception("Task failed: %s", doing)
+                q.put(("error", exc))
+
+        def check():
+            try:
+                kind, payload = q.get_nowait()
+            except queue.Empty:
+                self.after(100, check)         # look again in 100 ms
+                return
+            self.progress.stop()
+            self.progress.config(mode="determinate", value=0)
+            self.busy = False
+            if kind == "ok":
+                try:
+                    on_done(payload)
+                    self.set_status(done_text)
+                except Exception as exc:
+                    log.exception("Updating the screen failed: %s", doing)
+                    self.show_error(exc, doing)
+            else:
+                self.show_error(payload, doing)
+            self.refresh_all()
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(100, check)
+
+    def show_error(self, exc, doing):
+        self.set_status("Something went wrong. See the message.")
+        if isinstance(exc, UserError):
+            message = str(exc)
+        else:
+            message = (f"Something went wrong while {doing}. Please check your data and try "
+                       f"again.\n\nDetails: {exc}")
+        messagebox.showerror("Consumetrics", message)
+
+    def _unhandled(self, exc_type, exc, tb):
+        log.error("Unhandled error", exc_info=(exc_type, exc, tb))
+        self.show_error(exc, "doing that")
+
+    # ---- actions called by the tabs ----
+    def load_bundled(self):
+        self.load_dataset(self.pipeline.default_data_path(), bundled=True)
+
+    def load_dataset(self, path, bundled):
+        def work():
+            return self.pipeline.load_hourly(path)
+
+        def done(result):
+            hourly, report = result
+            s = self.state
+            s.hourly, s.report, s.valid = hourly, report, hourly is not None
+            s.preprocessed, s.train, s.test, s.trained, s.anomalies = False, None, None, None, None
+            self.data_tab.show_validation(Path(path).name, report, bundled)
+            if s.valid:
+                self.header_info.config(
+                    text=f"{Path(path).name}   |   {report['start']:%d %b %Y} to {report['end']:%d %b %Y}")
+                self.set_status("Data loaded and valid. Run preprocessing next.")
+            else:
+                self.header_info.config(text=f"{Path(path).name}   |   not usable")
+            self.dash_tab.refresh()
+            for tab in self.extra_tabs:
+                if hasattr(tab, "on_data") and s.valid:
+                    tab.on_data(s.hourly)
+
+        self.run_task(work, done, "Loading data...", "Data loaded.", "loading the data")
+
+    def run_preprocessing(self):
+        s = self.state
+        if not s.valid:
+            return
+
+        def work():
+            return self.pipeline.split(s.hourly)
+
+        def done(result):
+            s.train, s.test = result
+            if len(s.train) == 0 or len(s.test) == 0:
+                raise UserError("The data could not be split into training and test months.")
+            s.preprocessed = True
+            self.data_tab.show_split(s.train, s.test)
+            self.dash_tab.refresh()
+
+        self.run_task(work, done, "Running preprocessing...", "Preprocessing done.",
+                      "preparing the data")
+
+    def train_model(self):
+        s = self.state
+        if not s.preprocessed:
+            return
+
+        def work():
+            return self.pipeline.train(s.hourly, s.train)
+
+        def done(trained):
+            s.trained = trained
+
+        self.run_task(work, done, "Training model...", "Model trained.", "training the model")
+
+    def analyze_test_month(self):
+        s = self.state
+        if s.trained is None:
+            return
+
+        def work():
+            anoms = self.pipeline.analyze(s.hourly, s.test, s.trained)
+            missing = [c for c in ANOMALY_COLUMNS if c not in anoms.columns]
+            if missing:
+                raise UserError("The analysis result is missing columns: " + ", ".join(missing))
+            return anoms
+
+        def done(anoms):
+            s.anomalies = anoms
+            self.dash_tab.refresh()
+            for tab in self.extra_tabs:
+                if hasattr(tab, "on_anomalies"):
+                    tab.on_anomalies(anoms)
+
+        self.run_task(work, done, "Analyzing the test month...", "Analysis finished.",
+                      "analyzing the test month")
+
+
+def run():
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    App().mainloop()
+
+
+if __name__ == "__main__":
+    run()

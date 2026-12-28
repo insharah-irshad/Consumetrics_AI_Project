@@ -4,9 +4,9 @@ and the model, and hands back plain DataFrames and dictionaries.
 """
 import pandas as pd
 
-from anomaly_model import build_anomaly_table, score, train
-from data_processing import load_raw, split_train_test, to_hourly, validate
-from feature_engineering import build_features, fit_baseline
+from .anomaly_model import build_anomaly_table, score, train
+from .data_processing import load_raw, split_train_test, to_hourly, validate
+from .feature_engineering import build_features, fit_baseline
 
 DEFAULT_HOURLY = "data/house31_hourly.csv"
 TRAIN_END = "2024-08-31"
@@ -62,3 +62,15 @@ def summary(hourly, table):
         "peak_hour": int(by_hour.idxmax()),              # hour of day with highest average use
         "anomaly_count": int(table["is_anomaly"].sum()),
     }
+
+
+def explain_anomaly(result, when):
+    """Insight text for one flagged hour (`when` = timestamp or 'YYYY-MM-DD HH:MM')."""
+    from .insights import explain
+    return explain(result["table"], result["hourly"], when)
+
+
+def find_patterns(result):
+    """List of pattern sentences across all flagged hours."""
+    from .insights import detect_patterns
+    return detect_patterns(result["table"])

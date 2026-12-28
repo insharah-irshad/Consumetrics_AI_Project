@@ -53,10 +53,15 @@ def plot_daily_totals(hourly):
     return fig
 
 
-def plot_consumption(hourly, anoms, test_start="2024-09-01"):
+def plot_consumption(hourly, anoms=None, test_start="2024-09-01"):
     """Usage over time, unusual hours as red dots, test period shaded."""
-    flagged = anoms[anoms["is_anomaly"]]
-    flagged_usage = hourly.loc[flagged.index, "usage_kw"]
+    if anoms is not None and "is_anomaly" in anoms.columns:
+        flagged = anoms[anoms["is_anomaly"]]
+        flagged_usage = hourly.loc[
+            hourly.index.intersection(flagged.index), "usage_kw"
+        ]
+    else:
+        flagged_usage = pd.Series(dtype=float)
 
     fig, ax = plt.subplots(figsize=(12, 4.5))
 
