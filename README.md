@@ -1,89 +1,278 @@
-# Consumetrics: Electricity Usage Analysis
+# Consumetrics — Electricity Consumption Analysis & Anomaly Detection
 
-Consumetrics is a Python desktop app that learns one household's normal electricity usage and flags **statistically unusual hours**. It uses an unsupervised model (Isolation Forest), shows charts and summary cards, and explains each flagged hour in plain language.
+**An AI-powered desktop application for analyzing household electricity consumption and identifying statistically unusual usage patterns.**
 
-It does **not** detect theft, meter faults or appliance faults, and it makes no accuracy claim on real data (the dataset has no verified anomaly labels). Results are for one house (House 31, Karachi) and one period (May to September 2024).
+Consumetrics is a Python-based application developed as a semester project for Programming for AI Lab at Hamdard University. It uses unsupervised machine learning to learn normal electricity consumption patterns and identify unusual hourly readings.
 
-Course: Programming for AI Lab, BS Artificial Intelligence, Hamdard University.
+The application combines data preprocessing, feature engineering, Isolation Forest, interactive visualizations and automated insight generation in a desktop interface.
 
-## Features
+> **Important:** Consumetrics identifies statistical anomalies. It does not confirm electricity theft, faulty meters or defective appliances.
 
-- Loads the bundled hourly data at startup and validates it (columns, date range, missing values)
-- Splits the data in time order: training May to Aug 2024, test Sep 2024
-- Dashboard with four summary cards (total kWh, average kW, peak hour, anomaly count) and a usage chart with anomalies in red
-- Training and analysis run in the background, so the window never freezes
-- Readable error messages instead of Python tracebacks
+---
 
-## Requirements
+## Project Overview
 
-- Ubuntu (tested with Python 3.12)
-- Python 3.10 or newer, with Tkinter
+Electricity consumption data contains patterns that can help households understand their usage and identify unusual changes.
 
-## Install
+Consumetrics processes historical electricity readings, establishes a baseline of normal consumption and uses an Isolation Forest model to flag unusual hourly observations.
+
+The application presents its findings through an interactive dashboard, anomaly table, pattern analysis and practical recommendations.
+
+## Key Features
+
+- **Dataset Validation:** Checks the loaded dataset and provides validation feedback.
+- **Data Preprocessing:** Handles missing readings and converts minute-level readings into hourly consumption data.
+- **Feature Engineering:** Extracts relevant consumption features using training-period statistics.
+- **Unsupervised Machine Learning:** Uses Isolation Forest to identify unusual consumption patterns.
+- **Anomaly Severity:** Classifies flagged observations into Low, Medium and High severity.
+- **Interactive Dashboard:** Displays consumption summaries and visualizations.
+- **Anomaly Detection:** Provides timestamps, anomaly scores and severity information.
+- **Pattern Analysis:** Identifies night-time anomalies, repeated unusual hours, consecutive anomalies and weekday/weekend differences.
+- **Recommendations:** Generates practical suggestions based on observed consumption patterns.
+- **Report Export:** Allows users to export anomaly results as CSV.
+- **Responsive Processing:** Runs computationally intensive tasks in background threads to keep the interface responsive.
+
+## Technology Stack
+
+| Category | Technologies |
+|---|---|
+| Programming Language | Python |
+| GUI | Tkinter, ttk |
+| Machine Learning | Scikit-learn |
+| ML Algorithm | Isolation Forest |
+| Data Processing | Pandas, NumPy |
+| Visualization | Matplotlib |
+| Model Persistence | Joblib |
+| Development Environment | Ubuntu Linux |
+
+## Machine Learning Methodology
+
+Consumetrics uses the **Isolation Forest** algorithm, an unsupervised machine learning technique designed to identify observations that differ from normal data patterns.
+
+### Processing Pipeline
+
+1. Load and validate electricity consumption data.
+2. Clean missing or invalid readings.
+3. Aggregate minute-level readings into hourly observations.
+4. Extract relevant consumption features.
+5. Establish a baseline using training data.
+6. Train the Isolation Forest model.
+7. Score observations from the test period.
+8. Identify unusual readings and assign severity levels.
+9. Generate explanations, patterns and recommendations.
+
+### Training and Testing Strategy
+
+To preserve the chronological order of electricity consumption data, the project uses a time-based split rather than random train-test splitting.
+
+| Dataset Period | Purpose |
+|---|---|
+| May–August 2024 | Model training |
+| September 2024 | Testing and anomaly detection |
+
+This approach evaluates the model on a later period rather than randomly mixing historical observations.
+
+### Anomaly Evaluation
+
+Real-world anomaly labels are not available for the household dataset. Therefore, conventional real-world classification accuracy cannot be established.
+
+The project also uses synthetic anomaly injection to evaluate detection performance through:
+
+- Precision
+- Recall
+- F1-score
+
+Synthetic evaluation results should be interpreted separately from performance on naturally occurring household consumption data.
+
+## Dataset
+
+The project uses **House 31 electricity consumption data** from the LUMS Residential Energy and Weather Data Pakistan (REWD-P) dataset.
+
+| Attribute | Details |
+|---|---|
+| Dataset | LUMS REWD-P |
+| Household | House 31 |
+| Location | Karachi, Pakistan |
+| Original Resolution | One-minute readings |
+| Time Coverage | November 2023 – October 2024 |
+| Main Target | Electricity Usage (kW) |
+| Additional Readings | Individual AC and kitchen consumption |
+
+The application uses the household's historical readings to establish consumption patterns.
+
+**Dataset limitation:** The analysis focuses on one household. Its learned consumption patterns should not be generalized to other households without separate training and validation.
+
+Please respect the original dataset's licensing and redistribution conditions.
+
+## Application Interface
+
+Consumetrics provides four main sections:
+
+| Section | Purpose |
+|---|---|
+| Overview | Consumption summaries and dashboard visualizations |
+| Data Explorer | Dataset information, validation and preprocessing |
+| Anomaly Detection | Flagged consumption hours and severity levels |
+| Insights & Reports | Patterns, explanations, recommendations and CSV export |
+
+## Installation and Setup
+
+### Prerequisites
+
+- Ubuntu Linux (or another compatible Linux distribution)
+- Python 3.10 or newer
+- Git
+- Tkinter support
+
+### 1. Clone the Repository
+
+```bash
+git clone -b feature/insights https://github.com/insharah-irshad/Consumetrics_AI_Project.git
+
+cd Consumetrics_AI_Project
+```
+
+### 2. Install System Dependencies
 
 ```bash
 sudo apt update
-sudo apt install -y git python3 python3-venv python3-tk
-git clone https://github.com/OWNER_USERNAME/Consumetrics.git
-cd Consumetrics
+
+sudo apt install -y python3 python3-venv python3-tk git
+```
+
+### 3. Create a Virtual Environment
+
+```bash
 python3 -m venv venv
+
 source venv/bin/activate
+```
+
+### 4. Install Python Dependencies
+
+```bash
+python -m pip install --upgrade pip
+
 pip install -r requirements.txt
 ```
 
-Run `source venv/bin/activate` each time you open a new terminal.
-
-## Run
+### 5. Launch the Application
 
 ```bash
-python3 main.py
+python main.py
 ```
 
-Use the tabs from left to right:
+## How to Use
 
-1. **Data**: check the validation summary, then click **Run preprocessing**.
-2. **Dashboard**: click **Train model**, then **Analyze test month**.
-3. **Anomalies** and **Insights and Report**: review the flagged hours and their explanations.
+Follow the application's workflow:
 
-Buttons stay disabled until the previous step is done, and a short hint beside them says what to do first.
+**Step 1 — Load Dataset**
 
-## Demo mode (before the real pipeline is merged)
+Load the available household electricity consumption dataset and review its validation results.
 
-If the model modules are not in `src/` yet, the app shows a red **DEMO MODE** label and runs on **fake** data from `data/dummy/`. Create it with:
+**Step 2 — Run Preprocessing**
 
-```bash
-python3 tools/make_dummy_data.py
+Execute preprocessing to prepare hourly observations and establish the training and testing periods.
+
+**Step 3 — Train Model**
+
+Train the Isolation Forest model using the training period.
+
+**Step 4 — Analyze Test Month**
+
+Run anomaly detection on the September 2024 test period.
+
+**Step 5 — Explore Results**
+
+Navigate through the application:
+
+- Overview: Review consumption statistics.
+- Data Explorer: Inspect the processed dataset.
+- Anomaly Detection: Examine unusual readings.
+- Insights & Reports: Explore patterns, recommendations and exportable results.
+
+## Project Structure
+
+```text
+Consumetrics_AI_Project/
+│
+├── data/
+│   ├── karachi_House31.csv
+│   ├── house31_hourly.csv
+│   └── consumetrics_anomaly_report.csv
+│
+├── files/
+│   ├── ARCHITECTURE.md
+│   ├── DESIGN.md
+│   ├── DECISIONS.md
+│   ├── STEPS.md
+│   ├── TASKS.md
+│   └── Consumetrics PRD.docx
+│
+├── models/
+│   ├── consumetrics_model.joblib
+│   └── isolation_forest.joblib
+│
+├── reports/
+│   ├── final_report.md
+│   ├── proposal.md
+│   ├── module_summaries.md
+│   ├── l6_results.txt
+│   └── Consumetrics_slides.pptx
+│
+├── src/
+│   ├── gui.py
+│   ├── data_processing.py
+│   ├── feature_engineering.py
+│   ├── anomaly_model.py
+│   ├── evaluation.py
+│   ├── visualization.py
+│   ├── insights.py
+│   ├── anomalies_tab.py
+│   ├── patterns_tab.py
+│   └── pipeline.py
+│
+├── tools/
+│   └── Development and evaluation scripts
+│
+├── main.py
+├── requirements.txt
+└── README.md
 ```
 
-The fake data and the demo results are only for building and testing the interface. Never use them in the report or in the viva results.
+## Limitations
 
-When the real files exist (`data/hourly.csv`, and the modules `feature_engineering.py`, `anomaly_model.py`), the app uses them automatically and the label disappears.
+- The model is developed around a single household's consumption history.
+- Real-world anomaly labels are unavailable, so actual anomaly detection accuracy cannot be established.
+- Statistical anomalies do not necessarily indicate equipment faults or abnormal human activity.
+- Changes in occupancy, weather, appliance usage and seasonal conditions can influence consumption patterns.
+- Recommendations are based on observed data and should be verified against actual household activities.
+- The current explanation system uses computed observations and rule-based insights; an external LLM integration is not part of the current implementation.
 
-## Project layout
+## Future Improvements
 
-```
-Consumetrics/
-  main.py              starts the app
-  src/gui.py           main window, Data and Dashboard tabs (no ML code)
-  src/                 data_processing, feature_engineering, anomaly_model,
-                       evaluation, visualization, insights, recommendations
-  data/                hourly data (data/dummy/ holds FAKE test data)
-  raw_data/            full CSV, git-ignored
-  models/              saved model and baseline
-  reports/             proposal, report, slides
-  tools/               helper scripts
-```
+Potential extensions include:
 
-See `PRD.md`, `ARCHITECTURE.md`, `DESIGN.md`, `DECISIONS.md`, `STEPS.md` and `TASKS.md` for the full design.
+- Comparison of multiple households.
+- Local Outlier Factor (LOF) model comparison.
+- Electricity consumption forecasting.
+- Electricity bill estimation.
+- More advanced anomaly explanations.
+- Expanded evaluation using verified anomaly labels.
 
-## AI explanations
+## Academic Information
 
-Written explanations come from a language model that receives only numbers computed by our code. If the service is unavailable, the app shows a plain-facts card instead. Keep any API key in an environment variable (for example `GEMINI_API_KEY`) and never commit it.
-
-## Dataset credit
-
-Data: **LUMS REWD-P** (Residential Energy and Weather Data Pakistan), Lahore University of Management Sciences, House 31 (Karachi). Check the dataset page for its usage terms before redistributing any data. The full file is not stored in this repository.
+**Course:** Programming for AI Lab  
+**Degree:** Bachelor of Science in Artificial Intelligence  
+**University:** Hamdard University  
+**Project:** Consumetrics — Electricity Usage Analysis
 
 ## Team
 
-Aiman (charts, Anomalies and Patterns tabs), Ashweena (main window, Data and Dashboard tabs, documents), and the lead (data, model, evaluation, insights).
+- **Insharah Irshad** — Project Lead, Data Processing, Machine Learning and Insights.
+- **Ashweena Khurram** — Application Development, Dashboard and Documentation.
+- **Syeda Aiman Sarfaraz** — Visualizations, Anomaly Detection and Pattern Analysis.
+
+---
+
+**Consumetrics — Turning electricity consumption data into meaningful insights.**

@@ -32,18 +32,18 @@ log = logging.getLogger("consumetrics")
 # Constants: colours, fonts, spacing (DESIGN.md sections 4 and 9)
 # --------------------------------------------------------------------------
 THEME = {
-    "bg": "#F5F7FA",
+    "bg": "#F6F8F7",
     "card": "#FFFFFF",
-    "border": "#DDE3EA",
-    "text": "#1F2933",
-    "muted": "#5B6770",
-    "accent": "#1F6FEB",
-    "line": "#4A6FA5",
-    "anomaly": "#D64545",
-    "sev_low": "#E0A800",
-    "sev_medium": "#E67E22",
-    "sev_high": "#D64545",
-    "disabled_bg": "#C9D1DA",
+    "border": "#E5EBE8",
+    "text": "#243746",
+    "muted": "#7B8B8A",
+    "accent": "#168C83",
+    "line": "#398FBA",
+    "anomaly": "#E47768",
+    "sev_low": "#E8B75B",
+    "sev_medium": "#E58B55",
+    "sev_high": "#D96B67",
+    "disabled_bg": "#DCE5E1",
 }
 # Change FONT_SCALE (for example to 1.3) to make everything bigger for a projector.
 FONT_SCALE = 1.0
@@ -53,7 +53,7 @@ GAP = 8         # between related elements
 SECTION = 16    # between sections
 
 ROOT = Path(__file__).resolve().parent.parent
-HOURLY_DATA = ROOT / "data" / "hourly.csv"                  # real file from the data member
+HOURLY_DATA = ROOT / "data" / "house31_hourly.csv"                  # real file from the data member
 DUMMY_HOURLY = ROOT / "data" / "dummy" / "dummy_hourly.csv"
 DUMMY_ANOMALIES = ROOT / "data" / "dummy" / "dummy_anomalies.csv"
 MODEL_PATH = ROOT / "models" / "consumetrics_model.joblib"
@@ -130,6 +130,7 @@ class Pipeline:
         self.features = _try_import("feature_engineering")
         self.model_mod = _try_import("anomaly_model")
         self.viz = _try_import("visualization")
+        self.insights = _try_import("insights")
         self.real_model = (_has(self.features, "fit_baseline", "build_features")
                            and _has(self.model_mod, "train", "score", "save_model"))
 
@@ -167,10 +168,18 @@ class Pipeline:
             return SimpleNamespace(model=None, baseline=None, demo=True)
         baseline = self.features.fit_baseline(train)
         feats = self.features.build_features(hourly, baseline)
-        model = self.model_mod.train(feats.loc[train.index])
-        MODEL_PATH.parent.mkdir(exist_ok=True)
-        self.model_mod.save_model(model, baseline, MODEL_PATH)
-        return SimpleNamespace(model=model, baseline=baseline, demo=False)
+        features_train = feats.loc[feats.index.intersection(train.index)]
+
+        bundle = self.model_mod.train(features_train, baseline)
+
+        MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+        self.model_mod.save_model(bundle, MODEL_PATH)
+
+        return SimpleNamespace(
+            model=bundle,
+            baseline=baseline,
+            demo=False
+        )
 
     def analyze(self, hourly, test, trained):
         if self.demo_mode:
@@ -180,7 +189,9 @@ class Pipeline:
             anoms = pd.read_csv(DUMMY_ANOMALIES, index_col="datetime", parse_dates=True)
             return anoms
         feats = self.features.build_features(hourly, trained.baseline)
-        return self.model_mod.score(trained.model, feats.loc[test.index])
+        features_test = feats.loc[feats.index.intersection(test.index)]
+        results = self.model_mod.score(trained.model, features_test)
+        return self.model_mod.build_anomaly_table(hourly, results, trained.baseline)
 
     def consumption_figure(self, hourly, anomalies, test_start):
         if _has(self.viz, "plot_consumption"):
@@ -233,8 +244,20 @@ def summary_stats(hourly, anomalies):
 # Small reusable widgets
 # --------------------------------------------------------------------------
 def make_fonts(root):
-    base = tkfont.nametofont("TkDefaultFont").actual()["family"]
-    s = lambda key: max(7, round(FONT_SIZES[key] * FONT_SCALE))
+    available = ["Inter", "Ubuntu", "DejaVu Sans"]
+    try:
+        import subprocess
+        installed = subprocess.check_output(
+            ["fc-list", ":", "family"], text=True
+        ).lower()
+        base = next(
+            (name for name in available if name.lower() in installed),
+            tkfont.nametofont("TkDefaultFont").actual()["family"]
+        )
+    except Exception:
+        base = tkfont.nametofont("TkDefaultFont").actual()["family"]
+
+    s = lambda key: max(8, round(FONT_SIZES[key] * FONT_SCALE))
     return {
         "header": (base, s("header"), "bold"),
         "card": (base, s("card"), "bold"),
@@ -244,25 +267,70 @@ def make_fonts(root):
         "status": (base, s("status")),
     }
 
-
 class SummaryCard(tk.Frame):
-    """A white card with a small label, a large number and a small note."""
+    """Premium KPI card with lightweight animated numeric values."""
 
     def __init__(self, parent, title, fonts):
-        super().__init__(parent, bg=THEME["card"], highlightbackground=THEME["border"],
-                         highlightthickness=1, padx=PAD, pady=PAD)
-        self._title = tk.Label(self, text=title, font=fonts["label"], bg=THEME["card"],
-                               fg=THEME["muted"], anchor="w")
-        self._value = tk.Label(self, text="--", font=fonts["card"], bg=THEME["card"],
-                               fg=THEME["text"], anchor="w")
-        self._note = tk.Label(self, text=" ", font=fonts["label"], bg=THEME["card"],
-                              fg=THEME["muted"], anchor="w")
-        for w in (self._title, self._value, self._note):
-            w.pack(fill="x")
+        super().__init__(
+            parent, bg=THEME["card"],
+            highlightbackground=THEME["border"],
+            highlightthickness=1, padx=PAD, pady=PAD
+        )
+        self._animation_id = None
+
+        tk.Frame(self, bg=THEME["accent"], height=3).pack(fill="x", pady=(0, 10))
+
+        self._title = tk.Label(
+            self, text=title.upper(), font=fonts["label"],
+            bg=THEME["card"], fg=THEME["muted"], anchor="w"
+        )
+        self._value = tk.Label(
+            self, text="--", font=fonts["card"],
+            bg=THEME["card"], fg=THEME["accent"], anchor="w"
+        )
+        self._note = tk.Label(
+            self, text=" ", font=fonts["label"],
+            bg=THEME["card"], fg=THEME["muted"], anchor="w"
+        )
+
+        for widget in (self._title, self._value, self._note):
+            widget.pack(fill="x")
 
     def set(self, value, note=" "):
-        self._value.config(text=value)
+        if self._animation_id is not None:
+            self.after_cancel(self._animation_id)
+            self._animation_id = None
+
         self._note.config(text=note)
+
+        try:
+            target = float(str(value).replace(",", ""))
+            if not target == target or abs(target) > 1e12:
+                raise ValueError
+
+            decimals = len(str(value).replace(",", "").split(".")[-1]) if "." in str(value) else 0
+            start = 0.0
+            steps = 18
+
+            def animate(step=1):
+                current = target * step / steps
+                if decimals:
+                    display = f"{current:,.{decimals}f}"
+                else:
+                    display = f"{current:,.0f}"
+                self._value.config(text=display)
+
+                if step < steps:
+                    self._animation_id = self.after(
+                        18, lambda: animate(step + 1)
+                    )
+                else:
+                    self._animation_id = None
+                    self._value.config(text=str(value))
+
+            animate()
+        except (ValueError, TypeError):
+            self._value.config(text=str(value))
 
 
 def section(parent, title, fonts):
@@ -286,29 +354,37 @@ class DataTab(ttk.Frame):
         f = app.fonts
 
         outer, box = section(self, "Dataset", f)
-        outer.pack(fill="x", pady=(0, SECTION))
+        outer.pack(fill="x", pady=(0, 20))
         self.dataset_label = tk.Label(box, text="Loading...", font=f["body"], bg=THEME["card"],
                                       fg=THEME["text"], anchor="w")
-        self.dataset_label.pack(side="left")
+        self.dataset_label.pack(side="left", padx=4, pady=5)
         self.browse_btn = ttk.Button(box, text="Browse other CSV", command=self.browse)
         self.browse_btn.pack(side="right")
 
         outer, box = section(self, "Validation", f)
-        outer.pack(fill="x", pady=(0, SECTION))
+        outer.pack(fill="x", pady=(0, 20))
         self.v_rows = self._field(box, "Rows", 0)
         self.v_period = self._field(box, "Period", 1)
         self.v_missing = self._field(box, "Missing values", 2)
         self.v_columns = self._field(box, "Columns found", 3)
-        self.v_problem = tk.Label(box, text="", font=f["body"], bg=THEME["card"],
-                                  fg=THEME["anomaly"], anchor="w", justify="left", wraplength=900)
-        self.v_problem.grid(row=4, column=0, columnspan=2, sticky="w", pady=(GAP, 0))
+        for col in range(4):
+            box.columnconfigure(col, weight=1)
+
+        self.v_problem = tk.Label(
+            box, text="", font=f["body"], bg=THEME["card"],
+            fg=THEME["anomaly"], anchor="w", justify="left",
+            wraplength=900
+        )
+        self.v_problem.grid(
+            row=1, column=0, columnspan=4, sticky="ew", pady=(14, 0)
+        )
 
         outer, box = section(self, "Analysis period", f)
-        outer.pack(fill="x", pady=(0, SECTION))
+        outer.pack(fill="x", pady=(0, 20))
         self.period_label = tk.Label(
             box, text="Training: May to Aug 2024      Test: Sep 2024", font=f["body"],
             bg=THEME["card"], fg=THEME["text"], anchor="w", justify="left")
-        self.period_label.pack(anchor="w")
+        self.period_label.pack(anchor="w", padx=4, pady=5)
 
         row = ttk.Frame(self)
         row.pack(fill="x")
@@ -318,13 +394,46 @@ class DataTab(ttk.Frame):
         self.hint = tk.Label(row, text="", font=f["label"], bg=THEME["bg"], fg=THEME["muted"])
         self.hint.pack(side="left", padx=GAP * 2)
 
+        # Dataset preview
+        preview_outer, preview_box = section(self, "Dataset Preview", f)
+        preview_outer.pack(fill="x", expand=False, pady=(0, 14))
+
+        self.preview_table = ttk.Treeview(
+            preview_box, show="headings", height=5
+        )
+        preview_y = ttk.Scrollbar(
+            preview_box, orient="vertical",
+            command=self.preview_table.yview
+        )
+        self.preview_table.configure(yscrollcommand=preview_y.set)
+        self.preview_table.pack(side="left", fill="both", expand=True)
+        preview_y.pack(side="right", fill="y")
+
+
+
     def _field(self, parent, label, row):
         f = self.app.fonts
-        tk.Label(parent, text=label, font=f["label"], bg=THEME["card"], fg=THEME["muted"],
-                 width=16, anchor="w").grid(row=row, column=0, sticky="w", pady=2)
-        value = tk.Label(parent, text="--", font=f["body"], bg=THEME["card"], fg=THEME["text"],
-                         anchor="w")
-        value.grid(row=row, column=1, sticky="w", pady=2)
+
+        card = tk.Frame(
+            parent, bg="#F8FAF9",
+            highlightbackground=THEME["border"],
+            highlightthickness=1, padx=12, pady=12
+        )
+        card.grid(
+            row=0, column=row, sticky="nsew",
+            padx=(0 if row == 0 else 9, 0), pady=3
+        )
+
+        tk.Label(
+            card, text=label.upper(), font=f["label"],
+            bg="#F8FAF9", fg=THEME["muted"], anchor="w"
+        ).pack(anchor="w")
+
+        value = tk.Label(
+            card, text="--", font=f["bold"],
+            bg="#F8FAF9", fg=THEME["text"], anchor="w"
+        )
+        value.pack(anchor="w", pady=(7, 0))
         return value
 
     # ---- actions ----
@@ -347,12 +456,55 @@ class DataTab(ttk.Frame):
             self.v_period.config(text=f"{report['start']:%d %b %Y} to {report['end']:%d %b %Y}")
         else:
             self.v_period.config(text="--")
-        self.v_missing.config(text=str(report["missing"]))
+        missing = int(report["missing"])
+        self.v_missing.config(
+            text=f"{missing:,}",
+            fg=THEME["anomaly"] if missing else THEME["accent"]
+        )
+
         if report["missing_cols"]:
-            self.v_columns.config(text="missing: " + ", ".join(report["missing_cols"]))
+            self.v_columns.config(
+                text="Missing: " + ", ".join(report["missing_cols"]),
+                fg=THEME["anomaly"]
+            )
         else:
-            self.v_columns.config(text="OK")
+            self.v_columns.config(text="All present", fg=THEME["accent"])
+
+        self.v_rows.config(fg=THEME["text"])
+        self.v_period.config(fg=THEME["text"])
         self.v_problem.config(text="\n".join(report["problems"]))
+        self.refresh_preview()
+
+    def refresh_preview(self):
+        hourly = self.app.state.hourly
+
+        if hourly is None or hourly.empty:
+            self.preview_table["columns"] = ()
+            return
+
+        columns = ["datetime"] + list(hourly.columns)
+        self.preview_table["columns"] = columns
+
+        for col in columns:
+            self.preview_table.heading(
+                col, text="Date & Time" if col == "datetime" else str(col)
+            )
+            self.preview_table.column(
+                col, width=145, minwidth=90, anchor="center"
+            )
+
+        self.preview_table.delete(*self.preview_table.get_children())
+
+        for timestamp, row in hourly.head(10).iterrows():
+            values = [timestamp.strftime("%d %b %Y, %H:%M")]
+            for value in row.tolist():
+                if pd.isna(value):
+                    values.append("--")
+                elif isinstance(value, (int, float)):
+                    values.append(f"{value:,.2f}")
+                else:
+                    values.append(str(value))
+            self.preview_table.insert("", "end", values=values)
 
     def refresh_buttons(self):
         s = self.app.state
@@ -382,12 +534,12 @@ class DashboardTab(ttk.Frame):
         f = app.fonts
 
         cards = ttk.Frame(self)
-        cards.pack(fill="x", pady=(0, SECTION))
+        cards.pack(fill="x", pady=(0, 22))
         self.cards = {}
         for i, (key, title) in enumerate([("total", "Total kWh"), ("avg", "Average kW"),
                                           ("peak", "Peak hour"), ("anoms", "Anomalies found")]):
             card = SummaryCard(cards, title, f)
-            card.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else GAP, 0))
+            card.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 12, 0))
             cards.columnconfigure(i, weight=1, uniform="cards")
             self.cards[key] = card
 
@@ -478,7 +630,7 @@ class PlaceholderTab(ttk.Frame):
         super().__init__(parent, style="TFrame", padding=PAD)
         self.app = app
         self.label = tk.Label(
-            self, text=f"{title}\n\nThis tab is built by {owner} and will plug in here.",
+            self, text=f"{title}\\n\\nThis tab is built by {owner} and will plug in here.",
             font=app.fonts["body"], bg=THEME["bg"], fg=THEME["muted"], justify="center")
         self.label.pack(expand=True)
         self._title, self._owner = title, owner
@@ -486,8 +638,501 @@ class PlaceholderTab(ttk.Frame):
     def on_anomalies(self, anomalies):
         n = int(anomalies["is_anomaly"].astype(bool).sum())
         self.label.config(
-            text=f"{self._title}\n\n{n} unusual hours were found.\n"
+            text=f"{self._title}\\n\\n{n} unusual hours were found.\\n"
                  f"The full view is built by {self._owner} and will plug in here.")
+
+
+class AnomaliesTab(ttk.Frame):
+    def __init__(self, parent, app):
+        super().__init__(parent, style="TFrame", padding=PAD)
+        self.app = app
+
+        ttk.Label(
+            self, text="Detected Anomalies",
+            font=app.fonts["header"]
+        ).pack(anchor="w", pady=(0, GAP))
+
+        summary_card = tk.Frame(
+            self, bg=THEME["card"],
+            highlightbackground=THEME["border"],
+            highlightthickness=1, padx=15, pady=13
+        )
+        summary_card.pack(fill="x", pady=(4, 16))
+
+        self.summary = tk.Label(
+            summary_card, text="Run anomaly analysis to see results.",
+            font=app.fonts["body"], bg=THEME["card"],
+            fg=THEME["text"], anchor="w"
+        )
+        self.summary.pack(fill="x")
+
+        table_frame = tk.Frame(
+            self, bg=THEME["card"],
+            highlightbackground=THEME["border"],
+            highlightthickness=1, padx=5, pady=5
+        )
+        table_frame.pack(fill="both", expand=True, pady=(0, 12))
+
+        columns = ("datetime", "score", "severity")
+        self.table = ttk.Treeview(
+            table_frame, columns=columns, show="headings", height=15
+        )
+
+        self.table.heading("datetime", text="Date and Time")
+        self.table.heading("score", text="Anomaly Score")
+        self.table.heading("severity", text="Severity")
+
+        self.table.column("datetime", width=220, anchor="center")
+        self.table.column("score", width=160, anchor="center")
+        self.table.column("severity", width=140, anchor="center")
+
+        scrollbar = ttk.Scrollbar(
+            table_frame, orient="vertical", command=self.table.yview
+        )
+        self.table.configure(yscrollcommand=scrollbar.set)
+
+        self.table.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+        self.table.tag_configure("High", background="#FCEAE8", foreground="#A9433D")
+        self.table.tag_configure("Medium", background="#FFF2E4", foreground="#A65D35")
+        self.table.tag_configure("Low", background="#FFF8E5", foreground="#87651D")
+
+        tk.Label(
+            self,
+            text="STATISTICAL ALERTS  ·  Unusual usage does not confirm an appliance fault or electricity theft.",
+            font=app.fonts["label"], bg=THEME["bg"],
+            fg=THEME["muted"], anchor="w", justify="left",
+            wraplength=850
+        ).pack(anchor="w", pady=(8, 0))
+
+    def on_anomalies(self, anomalies):
+        for item in self.table.get_children():
+            self.table.delete(item)
+
+        flagged = anomalies.loc[
+            anomalies["is_anomaly"].astype(bool)
+        ]
+
+        total = len(flagged)
+        counts = flagged["severity"].value_counts()
+
+        self.summary.config(
+            text=(
+                f"Total unusual hours: {total}    |    "
+                f"High: {counts.get('High', 0)}    "
+                f"Medium: {counts.get('Medium', 0)}    "
+                f"Low: {counts.get('Low', 0)}"
+            )
+        )
+
+        for timestamp, row in flagged.iterrows():
+            self.table.insert(
+                "",
+                "end",
+                values=(
+                    timestamp.strftime("%d %b %Y, %H:%M"),
+                    f"{float(row['score']):.4f}",
+                    row["severity"]
+                ),
+                tags=(str(row["severity"]),)
+            )
+
+
+
+class InsightsReportTab(ttk.Frame):
+    """Display anomaly patterns, explain selected hours and export a CSV report."""
+
+    def __init__(self, parent, app):
+        super().__init__(parent, style="TFrame", padding=PAD)
+        self.app = app
+        self.anomalies = None
+
+        # Scrollable content area keeps every section accessible.
+        shell = ttk.Frame(self, style="TFrame")
+        shell.pack(fill="both", expand=True)
+
+        self.canvas = tk.Canvas(
+            shell, background=THEME["bg"],
+            highlightthickness=0, borderwidth=0
+        )
+        scrollbar = ttk.Scrollbar(
+            shell, orient="vertical", command=self.canvas.yview
+        )
+        self.canvas.configure(yscrollcommand=scrollbar.set)
+
+        scrollbar.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+
+        self.content = ttk.Frame(self.canvas, style="TFrame")
+        self.content_window = self.canvas.create_window(
+            (0, 0), window=self.content, anchor="nw"
+        )
+
+        self.content.bind(
+            "<Configure>",
+            lambda event: self.canvas.configure(
+                scrollregion=self.canvas.bbox("all")
+            )
+        )
+        self.canvas.bind(
+            "<Configure>",
+            lambda event: self.canvas.itemconfigure(
+                self.content_window, width=event.width
+            )
+        )
+
+
+        ttk.Label(
+            self.content, text="Insights and Report", font=app.fonts["header"]
+        ).pack(anchor="w", pady=(0, GAP))
+
+        self.summary = ttk.Label(
+            self.content, text="Run anomaly analysis to generate insights.",
+            font=app.fonts["body"]
+        )
+        self.summary.pack(anchor="w", pady=(0, GAP))
+
+        buttons = ttk.Frame(self.content)
+        buttons.pack(fill="x", pady=(0, GAP))
+
+        ttk.Button(
+            buttons, text="Refresh Insights", command=self.refresh
+        ).pack(side="left", padx=(0, GAP))
+
+        ttk.Button(
+            buttons, text="Export CSV Report", command=self.export_report
+        ).pack(side="left")
+
+        # Premium insight cards: wider evidence panel, compact action panel.
+        insight_panels = tk.Frame(self.content, bg=THEME["bg"])
+        insight_panels.pack(fill="x", pady=(12, 18))
+        insight_panels.columnconfigure(0, weight=3)
+        insight_panels.columnconfigure(1, weight=2)
+
+        patterns_frame = tk.Frame(
+            insight_panels, bg=THEME["card"],
+            highlightthickness=1, highlightbackground=THEME["border"],
+            padx=14, pady=12
+        )
+        patterns_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+
+        recommendations_frame = tk.Frame(
+            insight_panels, bg=THEME["card"],
+            highlightthickness=1, highlightbackground=THEME["border"],
+            padx=14, pady=12
+        )
+        recommendations_frame.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+
+        tk.Label(
+            patterns_frame, text="OVERALL PATTERNS",
+            font=app.fonts["bold"], bg=THEME["card"],
+            fg=THEME["accent"], anchor="w"
+        ).pack(fill="x", pady=(0, 9))
+
+        self.patterns_box = tk.Text(
+            patterns_frame, height=6, wrap="word",
+            font=app.fonts["body"], bg="#F8FAF9",
+            fg=THEME["text"], relief="flat", borderwidth=0,
+            highlightthickness=0, padx=10, pady=10,
+            spacing1=3, spacing3=3
+        )
+        self.patterns_box.pack(fill="both", expand=True)
+        self._set_text(
+            self.patterns_box,
+            "Patterns will appear after anomaly analysis."
+        )
+
+        tk.Label(
+            recommendations_frame, text="RECOMMENDED ACTIONS",
+            font=app.fonts["bold"], bg=THEME["card"],
+            fg=THEME["accent"], anchor="w"
+        ).pack(fill="x", pady=(0, 9))
+
+        self.recommendations_box = tk.Text(
+            recommendations_frame, height=6, wrap="word",
+            font=app.fonts["body"], bg="#F8FAF9",
+            fg=THEME["text"], relief="flat", borderwidth=0,
+            highlightthickness=0, padx=10, pady=10,
+            spacing1=3, spacing3=3
+        )
+        self.recommendations_box.pack(fill="both", expand=True)
+        self._set_text(
+            self.recommendations_box,
+            "Evidence-based suggestions will appear after analysis."
+        )
+
+        ttk.Label(
+            self.content, text="Anomaly Details — Select a row to investigate",
+            font=app.fonts["bold"]
+        ).pack(anchor="w", pady=(GAP, 2))
+
+        table_frame = ttk.Frame(self.content)
+        table_frame.pack(fill="both", expand=True)
+
+        columns = ("time", "actual", "usual", "severity")
+        self.table = ttk.Treeview(
+            table_frame, columns=columns, show="headings", height=5
+        )
+
+        headings = {
+            "time": "Date and Time",
+            "actual": "Actual kW",
+            "usual": "Usual kW",
+            "severity": "Severity",
+        }
+        widths = {"time": 220, "actual": 120, "usual": 120, "severity": 120}
+
+        for col in columns:
+            self.table.heading(col, text=headings[col])
+            self.table.column(col, width=widths[col], anchor="center")
+
+        scrollbar = ttk.Scrollbar(
+            table_frame, orient="vertical", command=self.table.yview
+        )
+        self.table.configure(yscrollcommand=scrollbar.set)
+        self.table.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        self.table.bind("<<TreeviewSelect>>", self.show_explanation)
+
+        ttk.Label(
+            self.content, text="Selected Hour Explanation",
+            font=app.fonts["bold"]
+        ).pack(anchor="w", pady=(GAP, 2))
+
+        self.explanation = tk.Text(
+            self.content, height=5, wrap="word", font=app.fonts["body"],
+            bg=THEME["card"], fg=THEME["text"], relief="flat",
+            borderwidth=0, highlightthickness=0, padx=10, pady=8
+        )
+        self.explanation.pack(fill="x")
+
+        self._set_text(
+            self.explanation,
+            "Select an unusual hour above to see its explanation."
+        )
+
+        ttk.Label(
+            self.content,
+            text="Statistical anomaly flags are not confirmed appliance faults or electricity theft.",
+            font=app.fonts["label"]
+        ).pack(anchor="w", pady=(GAP, 0))
+
+    @staticmethod
+    def _set_text(widget, content):
+        content = str(content).replace("\\n", "\n")
+        widget.config(state="normal")
+        widget.delete("1.0", "end")
+        widget.insert("1.0", content)
+        widget.config(state="disabled")
+
+    def on_data(self, hourly):
+        self.anomalies = None
+        self.refresh()
+
+    def on_anomalies(self, anomalies):
+        self.anomalies = anomalies.copy()
+        self.refresh()
+
+    def refresh(self):
+        for item in self.table.get_children():
+            self.table.delete(item)
+
+        hourly = self.app.state.hourly
+
+        if hourly is None:
+            self.summary.config(
+                text="No dataset loaded. Load your electricity data to begin."
+            )
+            self._set_text(
+                self.patterns_box,
+                "Your consumption patterns will be analysed here."
+            )
+            self._set_text(
+                self.recommendations_box,
+                "Recommendations will become available after analysis."
+            )
+            self._set_text(
+                self.explanation,
+                "Load a dataset and run anomaly analysis to investigate unusual hours."
+            )
+            return
+
+        if self.anomalies is None:
+            self.summary.config(
+                text="Dataset ready. Run anomaly analysis to unlock your insights."
+            )
+            self._set_text(
+                self.patterns_box,
+                "Your data is loaded. Recurring patterns will appear after analysis."
+            )
+            self._set_text(
+                self.recommendations_box,
+                "Recommended actions will be based on the consumption patterns detected."
+            )
+            self._set_text(
+                self.explanation,
+                "No analysis results yet. Run anomaly detection, then select an unusual hour."
+            )
+            return
+
+        flagged = self.anomalies[
+            self.anomalies["is_anomaly"].astype(bool)
+        ]
+        counts = flagged["severity"].value_counts()
+
+        if flagged.empty:
+            self.summary.config(
+                text="Analysis complete. No unusual consumption hours were flagged."
+            )
+        else:
+            self.summary.config(
+                text=(
+                    f"Analysis complete  |  {len(flagged)} unusual hours  |  "
+                    f"High: {counts.get('High', 0)}   "
+                    f"Medium: {counts.get('Medium', 0)}   "
+                    f"Low: {counts.get('Low', 0)}"
+                )
+            )
+
+        insights = self.app.pipeline.insights
+
+        if insights is not None:
+            patterns = insights.detect_patterns(self.anomalies)
+            recommendations = insights.generate_recommendations(
+                self.anomalies, hourly
+            )
+        else:
+            patterns = []
+            recommendations = [
+                "The insights module is unavailable. "
+                "Please check the application logs."
+            ]
+
+        pattern_text = (
+            "\\n".join(f"• {item}" for item in patterns)
+            if patterns else
+            "No recurring patterns were detected in the flagged hours."
+        )
+
+        recommendation_text = "\\n\\n".join(
+            f"• {item}" for item in recommendations
+        )
+
+        self._set_text(self.patterns_box, pattern_text)
+        self._set_text(
+            self.recommendations_box, recommendation_text
+        )
+
+        for when, row in flagged.iterrows():
+            self.table.insert(
+                "",
+                "end",
+                iid=pd.Timestamp(when).isoformat(),
+                values=(
+                    pd.Timestamp(when).strftime("%d %b %Y, %H:%M"),
+                    f"{float(row['actual_kw']):.2f}",
+                    f"{float(row['usual_kw']):.2f}",
+                    row["severity"],
+                )
+            )
+
+        if flagged.empty:
+            explanation_text = (
+                "There are no flagged hours to investigate in this test period. "
+                "Continue monitoring consumption as new data becomes available."
+            )
+        else:
+            explanation_text = (
+                "Select an unusual hour from the table above. "
+                "Its actual usage, usual baseline and surrounding context "
+                "will be explained here."
+            )
+
+        self._set_text(self.explanation, explanation_text)
+
+    def show_explanation(self, event=None):
+        selected = self.table.selection()
+        if not selected:
+            return
+
+        if self.app.pipeline.insights is None:
+            self._set_text(
+                self.explanation,
+                "The insights module could not be loaded."
+            )
+            return
+
+        when = pd.Timestamp(selected[0])
+        try:
+            explanation = self.app.pipeline.insights.explain(
+                self.anomalies,
+                self.app.state.hourly,
+                when
+            )
+            self._set_text(self.explanation, explanation)
+        except Exception as exc:
+            log.exception("Could not generate anomaly explanation")
+            self._set_text(
+                self.explanation,
+                f"Could not generate this explanation: {exc}"
+            )
+
+    def export_report(self):
+        if self.anomalies is None:
+            messagebox.showinfo(
+                "No report available",
+                "Please run anomaly analysis before exporting."
+            )
+            return
+
+        path = filedialog.asksaveasfilename(
+            title="Save Consumetrics Report",
+            defaultextension=".csv",
+            filetypes=[("CSV files", "*.csv")],
+            initialfile="consumetrics_anomaly_report.csv"
+        )
+        if not path:
+            return
+
+        try:
+            report = self.anomalies.copy()
+            flagged = report["is_anomaly"].astype(bool)
+
+            report["insight"] = ""
+            if self.app.pipeline.insights is not None:
+                for when in report.index[flagged]:
+                    report.at[when, "insight"] = (
+                        self.app.pipeline.insights.explain(
+                            self.anomalies,
+                            self.app.state.hourly,
+                            when
+                        )
+                    )
+
+                patterns = self.app.pipeline.insights.detect_patterns(
+                    self.anomalies
+                )
+            else:
+                patterns = []
+
+            report["overall_patterns"] = " | ".join(patterns)
+            report["safety_note"] = (
+                "Statistical anomaly; not a confirmed appliance fault or theft."
+            )
+
+            report.to_csv(path, index_label="datetime")
+
+            messagebox.showinfo(
+                "Report exported",
+                f"CSV report saved successfully:\n{path}"
+            )
+        except Exception as exc:
+            log.exception("Could not export report")
+            messagebox.showerror(
+                "Export failed",
+                f"Could not save the report:\n{exc}"
+            )
 
 
 # --------------------------------------------------------------------------
@@ -517,37 +1162,81 @@ class App(tk.Tk):
         st = ttk.Style(self)
         st.theme_use("clam")
         f = self.fonts
-        st.configure(".", font=f["body"], background=THEME["bg"], foreground=THEME["text"])
-        st.configure("TFrame", background=THEME["bg"])
-        st.configure("TButton", font=f["body"], padding=(14, 6))
-        st.configure("Accent.TButton", background=THEME["accent"], foreground="#FFFFFF",
-                     bordercolor=THEME["accent"], focusthickness=2)
-        st.map("Accent.TButton",
-               background=[("disabled", THEME["disabled_bg"]), ("active", "#1858BF")],
-               foreground=[("disabled", "#FFFFFF")])
-        st.configure("TNotebook", background=THEME["bg"], borderwidth=0)
-        st.configure("TNotebook.Tab", font=f["body"], padding=(16, 8), background=THEME["border"],
+
+        st.configure(".", font=f["body"], background=THEME["bg"],
                      foreground=THEME["text"])
-        st.map("TNotebook.Tab",
-               background=[("selected", THEME["accent"])],
-               foreground=[("selected", "#FFFFFF")])
-        st.configure("Horizontal.TProgressbar", troughcolor=THEME["border"],
+        st.configure("TFrame", background=THEME["bg"])
+        st.configure("TButton", font=f["body"], padding=(14, 8),
+                     background=THEME["card"], foreground=THEME["text"],
+                     bordercolor=THEME["border"])
+        st.map("TButton", background=[("active", "#EAF3F0")])
+
+        st.configure("Accent.TButton", background=THEME["accent"],
+                     foreground="#FFFFFF", bordercolor=THEME["accent"],
+                     padding=(14, 8))
+        st.map("Accent.TButton",
+               background=[("disabled", THEME["disabled_bg"]),
+                           ("active", "#11766F")],
+               foreground=[("disabled", "#FFFFFF")])
+
+        st.configure("Treeview", background="#FFFFFF",
+                     fieldbackground="#FFFFFF", foreground=THEME["text"],
+                     rowheight=30, borderwidth=0, font=f["body"])
+        st.configure("Treeview.Heading", background="#EEF4F1",
+                     foreground=THEME["text"], font=f["bold"],
+                     padding=(9, 8), relief="flat")
+        st.map("Treeview",
+               background=[("selected", "#DDF0EB")],
+               foreground=[("selected", THEME["text"])])
+
+        st.configure(
+            "Vertical.TScrollbar",
+            background="#D5E2DD",
+            troughcolor="#F1F5F3",
+            bordercolor="#F1F5F3",
+            lightcolor="#D5E2DD",
+            darkcolor="#D5E2DD",
+            arrowcolor="#718B83",
+            arrowsize=10,
+            width=10
+        )
+        st.map(
+            "Vertical.TScrollbar",
+            background=[("active", "#AFC8BE")]
+        )
+
+        st.configure("Horizontal.TProgressbar",
+                     troughcolor=THEME["border"],
                      background=THEME["accent"])
 
     def _build_header(self):
-        bar = tk.Frame(self, bg=THEME["card"], highlightbackground=THEME["border"],
+        bar = tk.Frame(self, bg=THEME["card"], height=64,
+                       highlightbackground=THEME["border"],
                        highlightthickness=1)
         bar.pack(side="top", fill="x")
-        tk.Label(bar, text="Consumetrics", font=self.fonts["header"], bg=THEME["card"],
-                 fg=THEME["text"]).pack(side="left", padx=PAD, pady=GAP)
-        self.demo_badge = tk.Label(bar, text="", font=self.fonts["bold"], bg=THEME["card"],
-                                   fg=THEME["anomaly"])
-        self.demo_badge.pack(side="left", padx=PAD)
-        self.header_info = tk.Label(bar, text="No dataset loaded", font=self.fonts["label"],
-                                    bg=THEME["card"], fg=THEME["muted"])
-        self.header_info.pack(side="right", padx=PAD)
+        bar.pack_propagate(False)
+
+        self.header_title = tk.Label(
+            bar, text="Overview", font=self.fonts["header"],
+            bg=THEME["card"], fg=THEME["text"]
+        )
+        self.header_title.pack(side="left", padx=22)
+
+        self.demo_badge = tk.Label(
+            bar, text="", font=self.fonts["label"],
+            bg="#FFF3E8", fg="#A65D35", padx=9, pady=4
+        )
+        self.demo_badge.pack(side="left", padx=10)
+
+        self.header_info = tk.Label(
+            bar, text="No dataset loaded",
+            font=self.fonts["label"], bg=THEME["card"],
+            fg=THEME["muted"]
+        )
+        self.header_info.pack(side="right", padx=22)
+
         if self.pipeline.demo_mode:
-            self.demo_badge.config(text="DEMO MODE: model and results are fake placeholders")
+            self.demo_badge.config(text="DEMO MODE · SAMPLE RESULTS")
 
     def _build_status_bar(self):
         bar = tk.Frame(self, bg=THEME["bg"])
@@ -559,20 +1248,168 @@ class App(tk.Tk):
         self.progress.pack(side="right", padx=PAD, pady=4)
 
     def _build_tabs(self):
-        self.tabs = ttk.Notebook(self)
-        self.tabs.pack(fill="both", expand=True, padx=PAD, pady=(PAD, 0))
-        self.data_tab = DataTab(self.tabs, self)
-        self.dash_tab = DashboardTab(self.tabs, self)
-        self.tabs.add(self.data_tab, text="Data")
-        self.tabs.add(self.dash_tab, text="Dashboard")
-        # Plug the teammates' real tab classes in here when they are ready.
+        self.workspace = tk.Frame(self, bg=THEME["bg"])
+        self.workspace.pack(fill="both", expand=True)
+
+        # Light sage sidebar
+        self.sidebar = tk.Frame(
+            self.workspace, bg="#EDF3F0", width=224
+        )
+        self.sidebar.pack(side="left", fill="y")
+        self.sidebar.pack_propagate(False)
+
+        brand = tk.Frame(self.sidebar, bg="#EDF3F0")
+        brand.pack(fill="x", padx=19, pady=(24, 28))
+
+        tk.Label(
+            brand, text="C",
+            font=(self.fonts["header"][0], 23, "bold"),
+            bg=THEME["accent"], fg="#FFFFFF",
+            width=2, height=1, padx=2, pady=3
+        ).pack(side="left")
+
+        brand_text = tk.Frame(brand, bg="#EDF3F0")
+        brand_text.pack(side="left", padx=10)
+
+        tk.Label(
+            brand_text, text="consumetrics",
+            font=self.fonts["bold"], bg="#EDF3F0",
+            fg=THEME["text"]
+        ).pack(anchor="w")
+
+        tk.Label(
+            brand_text, text="ENERGY INTELLIGENCE",
+            font=(self.fonts["label"][0], 7, "bold"),
+            bg="#EDF3F0", fg=THEME["muted"]
+        ).pack(anchor="w", pady=(2, 0))
+
+        tk.Label(
+            self.sidebar, text="WORKSPACE",
+            font=(self.fonts["label"][0], 8, "bold"),
+            bg="#EDF3F0", fg=THEME["muted"]
+        ).pack(anchor="w", padx=22, pady=(0, 10))
+
+        self.page_area = tk.Frame(self.workspace, bg=THEME["bg"])
+        self.page_area.pack(
+            side="left", fill="both", expand=True,
+            padx=20, pady=18
+        )
+
+        # Existing screens are preserved; no backend changes.
+        self.data_tab = DataTab(self.page_area, self)
+        self.dash_tab = DashboardTab(self.page_area, self)
         self.extra_tabs = [
-            PlaceholderTab(self.tabs, self, "Anomalies", "Aiman"),
-            PlaceholderTab(self.tabs, self, "Insights and Report", "the data and model lead"),
+            AnomaliesTab(self.page_area, self),
+            InsightsReportTab(self.page_area, self),
         ]
-        self.tabs.add(self.extra_tabs[0], text="Anomalies")
-        self.tabs.add(self.extra_tabs[1], text="Insights and Report")
+
+        self.pages = [
+            self.dash_tab,
+            self.data_tab,
+            self.extra_tabs[0],
+            self.extra_tabs[1],
+        ]
+
+        self.page_titles = [
+            "Overview",
+            "Data Explorer",
+            "Anomaly Detection",
+            "Insights & Reports",
+        ]
+
+        navigation = [
+            ("⌂", "Overview"),
+            ("▤", "Data Explorer"),
+            ("◈", "Anomaly Detection"),
+            ("▧", "Insights & Reports"),
+        ]
+
+        self.nav_buttons = []
+
+        for index, (icon, label) in enumerate(navigation):
+            button = tk.Button(
+                self.sidebar,
+                text=f"  {icon}    {label}",
+                anchor="w",
+                font=self.fonts["body"],
+                relief="flat",
+                bd=0,
+                bg="#EDF3F0",
+                fg=THEME["muted"],
+                activebackground="#DDECE6",
+                activeforeground=THEME["accent"],
+                padx=13,
+                pady=12,
+                cursor="hand2",
+                command=lambda i=index: self.show_page(i),
+            )
+            button.pack(fill="x", padx=11, pady=3)
+            self.nav_buttons.append(button)
+
+            button.bind(
+                "<Enter>",
+                lambda event, i=index: self._animate_nav_hover(i, True)
+            )
+            button.bind(
+                "<Leave>",
+                lambda event, i=index: self._animate_nav_hover(i, False)
+            )
+
+        tk.Label(
+            self.sidebar,
+            text="SMART ENERGY ANALYTICS\\nStatistical insights · Local analysis",
+            font=(self.fonts["label"][0], 8),
+            bg="#EDF3F0",
+            fg=THEME["muted"],
+            justify="left",
+        ).pack(side="bottom", anchor="w", padx=20, pady=20)
+
+        for page in self.pages:
+            page.place(relx=0, rely=0, relwidth=1, relheight=1)
+
+        self.show_page(0)
         self.refresh_all()
+
+    def _animate_nav_hover(self, index, entering):
+        """Apply a lightweight animated hover transition to navigation."""
+        if index == getattr(self, "current_page", 0):
+            return
+
+        start = "#EDF3F0"
+        end = "#DFECE7" if entering else "#EDF3F0"
+
+        def rgb(value):
+            return tuple(int(value[i:i+2], 16) for i in (1, 3, 5))
+
+        a, b = rgb(start), rgb(end)
+
+        for step in range(1, 7):
+            colour = "#" + "".join(
+                f"{round(a[j] + (b[j] - a[j]) * step / 6):02X}"
+                for j in range(3)
+            )
+            self.after(
+                step * 15,
+                lambda c=colour: self.nav_buttons[index].config(bg=c)
+            )
+
+    def show_page(self, index):
+        self.pages[index].tkraise()
+        self.header_title.config(text=self.page_titles[index])
+
+        for i, button in enumerate(self.nav_buttons):
+            active = i == index
+            button.config(
+                bg="#DCEDE7" if active else "#EDF3F0",
+                fg=THEME["accent"] if active else THEME["muted"],
+                font=(
+                    self.fonts["body"][0],
+                    self.fonts["body"][1],
+                    "bold" if active else "normal",
+                ),
+            )
+
+        self.current_page = index
 
     # ---- status helpers ----
     def set_status(self, text):
@@ -589,6 +1426,21 @@ class App(tk.Tk):
             return
         self.busy = True
         self.set_status(start_text)
+
+        # Lightweight animated loading dots
+        loading_job = {"id": None}
+
+        def animate_loading(step=0):
+            if not self.busy:
+                return
+            dots = "." * (step % 3 + 1)
+            self.status.config(text=f"{start_text}{dots}")
+            loading_job["id"] = self.after(
+                350, animate_loading, step + 1
+            )
+
+        animate_loading()
+
         self.progress.config(mode="indeterminate")
         self.progress.start(12)
         self.refresh_all()
@@ -610,6 +1462,10 @@ class App(tk.Tk):
             except queue.Empty:
                 self.after(100, check)         # look again in 100 ms
                 return
+            if loading_job["id"] is not None:
+                self.after_cancel(loading_job["id"])
+                loading_job["id"] = None
+
             self.progress.stop()
             self.progress.config(mode="determinate", value=0)
             self.busy = False
