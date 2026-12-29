@@ -3,8 +3,8 @@ python3 tools/check_l1.py data/karachi_House31.csv"""
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from data_processing import load_raw, validate
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.data_processing import load_raw, validate
 
 df = load_raw(sys.argv[1])
 print(df.head(3))

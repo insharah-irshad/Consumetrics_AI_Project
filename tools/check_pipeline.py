@@ -3,8 +3,8 @@ python3 tools/check_pipeline.py"""
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from pipeline import load_data, run_analysis, summary
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.pipeline import load_data, run_analysis, summary
 
 hourly, report = load_data("data/house31_hourly.csv")
 print("Load report:", report)
