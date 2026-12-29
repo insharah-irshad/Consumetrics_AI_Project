@@ -11,3 +11,7 @@ venv/
 
 models/*.joblib
 reports/test_*.png
+
+*.bak
+
+*.bak

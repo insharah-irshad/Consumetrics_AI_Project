@@ -127,7 +127,7 @@ Consumetrics provides four main sections:
 ### 1. Clone the Repository
 
 ```bash
-git clone -b feature/insights https://github.com/insharah-irshad/Consumetrics_AI_Project.git
+git clone https://github.com/insharah-irshad/Consumetrics_AI_Project.git
 
 cd Consumetrics_AI_Project
 ```

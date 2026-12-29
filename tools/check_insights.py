@@ -3,8 +3,8 @@ python3 tools/check_insights.py"""
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from pipeline import explain_anomaly, find_patterns, load_data, run_analysis
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.pipeline import explain_anomaly, find_patterns, load_data, run_analysis
 
 hourly, _ = load_data("data/house31_hourly.csv")
 result = run_analysis(hourly)

@@ -3,8 +3,8 @@ python3 tools/check_l2.py data/karachi_House31.csv"""
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from data_processing import (AC_COLUMNS, load_raw, save_hourly,
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.data_processing import (AC_COLUMNS, load_raw, save_hourly,
                              split_train_test, to_hourly)
 
 raw = load_raw(sys.argv[1])

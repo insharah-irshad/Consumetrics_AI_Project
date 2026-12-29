@@ -5,12 +5,12 @@ from pathlib import Path
 
 import pandas as pd
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from anomaly_model import train
-from data_processing import split_train_test
-from evaluation import (evaluate, evaluate_fixed_threshold, evaluate_hour_zscore,
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.anomaly_model import train
+from src.data_processing import split_train_test
+from src.evaluation import (evaluate, evaluate_fixed_threshold, evaluate_hour_zscore,
                         inject_synthetic_anomalies)
-from feature_engineering import build_features, fit_baseline
+from src.feature_engineering import build_features, fit_baseline
 
 hourly = pd.read_csv("data/house31_hourly.csv", index_col="datetime", parse_dates=True)
 train_h, _ = split_train_test(hourly)
