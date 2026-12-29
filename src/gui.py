@@ -1301,6 +1301,7 @@ class App(tk.Tk):
         self.extra_tabs = [
             AnomaliesTab(self.page_area, self),
             InsightsReportTab(self.page_area, self),
+            PatternsPage(self.page_area, self),
         ]
 
         self.pages = [
@@ -1308,6 +1309,7 @@ class App(tk.Tk):
             self.data_tab,
             self.extra_tabs[0],
             self.extra_tabs[1],
+            self.extra_tabs[2],
         ]
 
         self.page_titles = [
@@ -1315,6 +1317,7 @@ class App(tk.Tk):
             "Data Explorer",
             "Anomaly Detection",
             "Insights & Reports",
+            "Patterns",
         ]
 
         navigation = [
@@ -1322,6 +1325,7 @@ class App(tk.Tk):
             ("▤", "Data Explorer"),
             ("◈", "Anomaly Detection"),
             ("▧", "Insights & Reports"),
+            ("#", "Patterns"),
         ]
 
         self.nav_buttons = []
@@ -1576,6 +1580,37 @@ class App(tk.Tk):
 
         self.run_task(work, done, "Analyzing the test month...", "Analysis finished.",
                       "analyzing the test month")
+
+
+class PatternsPage(tk.Frame):
+    """Wraps Aiman's PatternsTab (four charts) so it fits the app's page system."""
+
+    def __init__(self, parent, app):
+        super().__init__(parent, bg=THEME["bg"])
+        self.app = app
+        self.inner = None
+        self.message = tk.Label(self, text="Load data to see usage patterns.",
+                                bg=THEME["bg"], fg=THEME["muted"])
+        self.message.pack(expand=True)
+
+    def on_data(self, hourly):
+        try:
+            src_dir = str(ROOT / "src")
+            if src_dir not in sys.path:
+                sys.path.insert(0, src_dir)
+            from patterns_tab import PatternsTab
+            if self.inner is None:
+                self.inner = PatternsTab(self)
+                self.inner.pack(fill="both", expand=True, padx=PAD, pady=PAD)
+                self.message.destroy()
+            self.inner.load(hourly)
+        except Exception as exc:                 # never crash the app for this tab
+            log.warning("Patterns tab could not load: %s", exc)
+            if self.inner is None:
+                self.message.config(text="Patterns are not available: " + str(exc))
+
+    def refresh(self):
+        pass
 
 
 def run():
