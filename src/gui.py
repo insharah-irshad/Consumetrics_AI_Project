@@ -1298,10 +1298,13 @@ class App(tk.Tk):
         # Existing screens are preserved; no backend changes.
         self.data_tab = DataTab(self.page_area, self)
         self.dash_tab = DashboardTab(self.page_area, self)
+        from src.appliance_usage import ApplianceUsageTab
+
         self.extra_tabs = [
             AnomaliesTab(self.page_area, self),
             InsightsReportTab(self.page_area, self),
             PatternsPage(self.page_area, self),
+            ApplianceUsageTab(self.page_area, self),
         ]
 
         self.pages = [
@@ -1310,6 +1313,7 @@ class App(tk.Tk):
             self.extra_tabs[0],
             self.extra_tabs[1],
             self.extra_tabs[2],
+            self.extra_tabs[3],
         ]
 
         self.page_titles = [
@@ -1318,6 +1322,7 @@ class App(tk.Tk):
             "Anomaly Detection",
             "Insights & Reports",
             "Patterns",
+            "Appliance Usage",
         ]
 
         navigation = [
@@ -1326,6 +1331,7 @@ class App(tk.Tk):
             ("◈", "Anomaly Detection"),
             ("▧", "Insights & Reports"),
             ("#", "Patterns"),
+            ("▥", "Appliance Usage"),
         ]
 
         self.nav_buttons = []
